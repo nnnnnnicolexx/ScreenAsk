@@ -1,0 +1,183 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-11-24T16:00:10+08:00",
+  "title": "Design System: ScreenAsk · 本机试用",
+  "extensions": {
+    "nativeAppKit": {
+      "source": "outputs/ScreenAsk/ScreenAsk.swift",
+      "platform": "macOS",
+      "scope": "当前用户本机的截图问答试用入口",
+      "units": "AppKit logical points; image metadata uses image pixels",
+      "colorAuthority": "NSColor semantic APIs and unmodified AppKit control defaults",
+      "colors": {
+        "text": {
+          "api": "NSColor.labelColor",
+          "usage": "常规标签、问答正文和角色标题"
+        },
+        "secondaryText": {
+          "api": "NSColor.secondaryLabelColor",
+          "usage": "截图占位、图片信息、说明、状态及辅助文案"
+        },
+        "transcriptBackground": {
+          "api": "NSColor.textBackgroundColor",
+          "usage": "问答文本视图背景"
+        },
+        "errorText": {
+          "api": "NSColor.systemRed",
+          "usage": "追加到问答记录的失败提示"
+        },
+        "inheritedAppearance": {
+          "api": "AppKit defaults",
+          "usage": "窗口、输入背景、按钮、边框、选择与焦点外观"
+        }
+      },
+      "appearance": "未覆盖应用外观；由系统语义颜色和原生控件响应浅色、深色与系统设置。没有静态色板或合成色阶。",
+      "fontAuthority": "NSFont.systemFont(ofSize:weight:); frontmatter system-ui denotes the native system font role",
+      "window": {
+        "initialContentRect": {
+          "width": 980,
+          "height": 720
+        },
+        "minimumWindowSize": {
+          "width": 800,
+          "height": 610
+        },
+        "styleMask": [
+          "titled",
+          "closable",
+          "miniaturizable",
+          "resizable"
+        ],
+        "title": "ScreenAsk · 本机试用"
+      },
+      "layoutBehavior": "截图栏宽度固定，对话栏伸展；无移动端断点。窗口最小尺寸与初始内容区尺寸属于不同 NSWindow 属性。",
+      "shapeAuthority": {
+        "buttons": "NSButton.bezelStyle.rounded; send uses controlSize.large",
+        "preview": "NSImageView.imageFrameStyle.grayBezel; scaleProportionallyUpOrDown; alignCenter",
+        "textContainers": "NSScrollView.borderType.bezelBorder"
+      },
+      "elevation": "没有应用定义的阴影。窗口与系统界面深度由 macOS 管理。",
+      "motion": "仅原生 spinning NSProgressIndicator；没有自定义过渡时长或 easing。",
+      "answerRendering": {
+        "viewClass": "NSTextView",
+        "selectable": true,
+        "editable": false,
+        "attributedTextEnabled": true,
+        "attributedTextPurpose": "角色标题字重、正文颜色与段落间距",
+        "markdownParsed": false,
+        "copyFormat": "plain text"
+      },
+      "previewPolicy": "不将原生 AppKit 控件伪造为 HTML/CSS。components 记录原生类、状态与语义；不提供并不存在于产品的 Web 预览。"
+    },
+    "typographyMeta": {
+      "section-title": {
+        "displayName": "分区及角色标题",
+        "purpose": "本次截图、问答及追加的你／回答标题"
+      },
+      "input-label": {
+        "displayName": "输入区标题",
+        "purpose": "你的问题"
+      },
+      "body": {
+        "displayName": "正文",
+        "purpose": "问题输入、欢迎说明和问答正文；追加问答带额外段落行间距"
+      },
+      "placeholder": {
+        "displayName": "截图占位",
+        "purpose": "未选择图片时的居中提示"
+      },
+      "instruction": {
+        "displayName": "操作说明",
+        "purpose": "截图快捷键说明"
+      },
+      "metadata": {
+        "displayName": "辅助信息",
+        "purpose": "图片信息、提交说明、状态、追问和发送快捷键"
+      }
+    }
+  },
+  "components": [
+    {
+      "name": "原生操作按钮",
+      "kind": "button",
+      "description": "NSButton rounded bezel；发送使用 large controlSize；颜色、圆角及交互外观由 AppKit 决定。",
+      "states": {
+        "sendEnabled": "ready && !busy && selectedImage && nonemptyQuestion",
+        "imageActionsEnabled": "!busy",
+        "stopVisible": "busy",
+        "retryVisible": "失败后显示；开始连接与连接成功时隐藏",
+        "copyEnabled": "当前回答已有文本，包括流式部分回答"
+      }
+    },
+    {
+      "name": "截图预览",
+      "kind": "custom",
+      "refersTo": "screenshot-preview",
+      "description": "PreviewView / NSImageView；灰色 bezel，图片等比居中，空状态显示居中说明。",
+      "states": {
+        "empty": "显示拖入截图及选择截图提示",
+        "selected": "隐藏占位并显示图片；下方显示文件名和图像像素尺寸",
+        "busy": "加载函数忽略换图请求；无另绘遮罩或拖拽高亮"
+      }
+    },
+    {
+      "name": "问答记录",
+      "kind": "custom",
+      "refersTo": "transcript",
+      "description": "可选中、不可编辑的 NSTextView；角色标题可加粗，模型答案保留 Markdown 原文；垂直滚动条自动隐藏。",
+      "states": {
+        "empty": "展示选择图片、用途及使用示例的欢迎说明",
+        "streaming": "逐段追加正文并滚动至末尾",
+        "error": "追加系统红色失败详情",
+        "copy": "系统选区复制或复制最近回答的纯文本"
+      }
+    },
+    {
+      "name": "问题输入",
+      "kind": "input",
+      "refersTo": "composer",
+      "description": "Composer / NSTextView；纯文本多行输入，支持撤销与系统编辑菜单。",
+      "states": {
+        "return": "换行",
+        "commandReturn": "调用发送；发送条件不足时不提交",
+        "afterImageLoad": "获取焦点；原问题为空时填入默认问题",
+        "afterSend": "清空；等待回答时仍可编辑",
+        "afterDone": "重新获取焦点"
+      }
+    },
+    {
+      "name": "连接与请求状态",
+      "kind": "custom",
+      "description": "原生 small spinning NSProgressIndicator 与次要色状态文本；长文本尾部省略。",
+      "states": {
+        "connecting": "正在连接 Codex…；显示旋转指示器",
+        "ready": "已连接当前 Codex 账号；隐藏旋转指示器",
+        "waiting": "已发送，正在等待回答…",
+        "streaming": "正在回答…",
+        "done": "已完成，可以继续追问",
+        "cancelled": "已停止；再次发送将基于本图开始新问答",
+        "failure": "未完成，请查看提示；显示重新连接"
+      }
+    }
+  ],
+  "narrative": {
+    "overview": "当前实现是供用户在本机验证截图问答的 macOS 工具窗口。视觉依据是 AppKit 既有系统规范：标准标题栏、系统字体、原生按钮、文本视图、文件选择器和焦点行为。不另行定义品牌隐喻或视觉方向。\n\n本文记录 `outputs/ScreenAsk/ScreenAsk.swift` 的实际实现；`PRODUCT.md` 中的跨平台、公司统一模型与团队试用是产品背景，不代表当前界面已经具备相应功能。`work/screenask/surface.txt` 的 960×700 是早期表面描述，最终窗口尺寸以源码及本文为准。",
+    "keyCharacteristics": [
+      "单窗口完成选择截图、预览、提问、阅读、追问和复制。",
+      "使用 macOS 语义颜色及系统控件，随系统外观适配浅色和深色。",
+      "布局以截图、对话与底部问题输入区形成直接的操作顺序。",
+      "答案保留模型返回的文本及 Markdown 原文，不进行 Markdown 排版。"
+    ],
+    "dos": [
+      "Do 使用 AppKit 语义颜色与系统字体，保留原生焦点和键盘编辑行为。",
+      "Do 以最终 Swift 源码为几何和状态规则的依据，区分逻辑点、图片像素、内容区与窗口尺寸。",
+      "Do 保持截图是否已选择、是否已发送和是否正在回答可见。",
+      "Do 如实说明答案按文本显示，Markdown 原文不会自动转为富文本。"
+    ],
+    "donts": [
+      "Don't 将本机试用入口描述成已经完成的跨平台团队产品。",
+      "Don't 为原生控件编造固定 HEX、圆角、阴影、hover 动效或品牌视觉规则。",
+      "Don't 把 HTML/CSS 控件示意当作 AppKit 原生实现的真实预览。"
+    ]
+  }
+}

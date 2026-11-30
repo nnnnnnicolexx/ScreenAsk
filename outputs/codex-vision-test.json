@@ -1,0 +1,29 @@
+{
+  "transport": "local Codex app-server via stdio",
+  "auth": "existing ChatGPT login",
+  "fixture": "codex-vision-test.png",
+  "turns": [
+    {
+      "test": "图片识别、翻译与计算",
+      "prompt": "请根据这张截图：提取报价单号和三项商品的数量、单价；算出商品总价；把底部三句英文备注翻译成中文。请简洁回答。",
+      "image_attached": true,
+      "first_text_seconds": 9.276,
+      "total_seconds": 12.137,
+      "stream_chunks": 136,
+      "answer": "报价单号：**Q-4827**\n\n| 商品 | 数量 | 单价（美元） |\n|---|---:|---:|\n| USB-C 扩展坞 | 3 | 79 |\n| 显示器支架 | 2 | 129 |\n| 网络摄像头 | 4 | 67 |\n\n**商品总价：**3 × 79 + 2 × 129 + 4 × 67 = **763 美元**。\n\n备注：\n1. 请最迟于周四确认。\n2. 批准后需 5 个工作日交货。\n3. 价格不含税费和运费。",
+      "status": "completed"
+    },
+    {
+      "test": "同一会话连续追问",
+      "prompt": "沿用刚才的报价，哪一项的整行金额最高？再帮我写一句英文回复，带上报价单号和商品总价，表示同意采购，并请对方确认含税费和运费的最终金额。",
+      "image_attached": false,
+      "first_text_seconds": 1.739,
+      "total_seconds": 2.955,
+      "stream_chunks": 49,
+      "answer": "网络摄像头的整行金额最高：4 × 67 = **268 美元**。\n\nWe approve the purchase under quote Q-4827 with a merchandise subtotal of $763; please confirm the final total including taxes and shipping.",
+      "status": "completed"
+    }
+  ],
+  "model": "gpt-6.2-sol",
+  "status": "completed"
+}

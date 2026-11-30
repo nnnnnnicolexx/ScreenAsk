@@ -1,0 +1,19 @@
+.DS_Store
+__pycache__/
+*.py[cod]
+.env
+.env.*
+!.env.example
+
+# Local experiments, logs, screenshots, and compiler caches
+/work/
+
+# Rebuild from the published source
+/outputs/ScreenAsk/ScreenAsk.app/
+
+# Earlier README artwork kept locally
+/docs/images/screenask-at-a-glance-*.png
+/docs/images/screenask-in-context-*.png
+/docs/images/screenask-overview-*.png
+/docs/images/screenask-review-*.png
+/docs/images/screenask-quote.png
