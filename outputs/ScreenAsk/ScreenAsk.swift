@@ -69,15 +69,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     let captureHint = NSTextField(wrappingLabelWithString: "")
     let retryHotKeyItem = NSMenuItem(title: "重新启用 F2", action: nil, keyEquivalent: "")
     var applicationBeforeHotKey: NSRunningApplication?
-    let floatingQuestion = FloatingQuestionController()
     let pinnedImages = PinnedImageController()
-    // Only the selected pin uses the live views. Other open pins keep their own conversation.
+    var pinQuestions: [UUID: FloatingQuestionController] = [:]
+    var floatingQuestion: FloatingQuestionController? { activePin.flatMap { pinQuestions[$0] } }
+    // The main window edits one conversation. Each pin keeps its own floating panel.
     struct PinChat {
         var file: URL?
         var imageLabel: String
         var mainDraft: String
         var transcript: NSAttributedString
-        var panel: FloatingQuestionState
         var pendingImage: Bool
         var message: String
         var latestAnswer: String
@@ -91,13 +91,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     var pinButton: NSButton!
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.setActivationPolicy(.regular)
         buildMenu()
         buildWindow()
         configureCapture()
         startBackend()
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
     }
     func label(_ text: String, size: CGFloat = 13, color: NSColor = .labelColor) -> NSTextField {
         let l = NSTextField(wrappingLabelWithString: text)
@@ -140,6 +137,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     func buildWindow() {
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 980, height: 720), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         window.title = "ScreenAsk · 本机试用"
+        window.isRestorable = false
         window.minSize = NSSize(width: 800, height: 610)
         window.center()
         window.delegate = self
@@ -371,14 +369,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 let delta = object["text"] as? String ?? ""
                 lastAnswer += delta
                 append(delta)
-                if activePin != nil { floatingQuestion.appendAnswer(delta) }
+                floatingQuestion?.appendAnswer(delta)
                 status.stringValue = "正在回答…"
             case "done":
                 guard object["id"] as? String == currentID else { continue }
                 if let text = object["text"] as? String, lastAnswer.isEmpty {
                     lastAnswer = text
                     append(text)
-                    if activePin != nil { floatingQuestion.appendAnswer(text) }
+                    floatingQuestion?.appendAnswer(text)
                 }
                 busy = false
                 let cancelled = object["cancelled"] as? Bool ?? false
@@ -387,7 +385,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 status.stringValue = cancelled ? "已停止；再次发送将基于本图开始新问答" : "已完成，可以继续追问"
                 append("\n\n")
                 currentID = ""
-                if activePin != nil { floatingQuestion.finish() }
+                floatingQuestion?.finish()
                 if window.isKeyWindow { window.makeFirstResponder(input) }
             case "error":
                 let message = object["message"] as? String ?? "请求失败，请重试。"
@@ -410,7 +408,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         status.stringValue = "未完成，请查看提示"
         append("\n\(message)\n\n", color: .systemRed)
         currentID = ""
-        if activePin != nil { floatingQuestion.showError(message) }
+        floatingQuestion?.showError(message)
         retryButton.isHidden = false
         updateControls()
     }
@@ -420,7 +418,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         stopButton.isHidden = !busy
         copyButton.isEnabled = !lastAnswer.isEmpty
         pinButton?.isEnabled = preview.image != nil
-        floatingQuestion.setState(ready: ready && selectedURL != nil, busy: busy || captureActive, message: status.stringValue)
+        for (id, question) in pinQuestions {
+            let selected = id == activePin
+            let hasFile = selected ? selectedURL != nil : savedChats[id]?.file != nil
+            let message = selected ? status.stringValue : (savedChats[id]?.message ?? "")
+            question.setState(ready: ready && hasFile, busy: selected && busy, message: message,
+                              blocked: captureActive || (!selected && busy))
+        }
     }
     func textDidChange(_ notification: Notification) { updateControls() }
     @objc func chooseImage() {
@@ -496,7 +500,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         currentID = UUID().uuidString
         lastAnswer = ""
         busy = true
-        if activePin != nil { floatingQuestion.beginQuestion(question) }
+        floatingQuestion?.beginQuestion(question)
         spinner.startAnimation(nil)
         status.stringValue = "已发送，正在等待回答…"
         var request: [String: Any] = ["id": currentID, "action": "ask", "text": question, "session": url.lastPathComponent]
@@ -551,40 +555,64 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         }
         try? FileManager.default.removeItem(at: url)
     }
-    private func hidePinQuestion() {
-        if let id = activePin { pinnedImages.setQuestionVisible(false, for: id) }
-        let panel = floatingQuestion.panel!
+    private func hidePinQuestion(_ id: UUID) {
+        guard let question = pinQuestions[id] else { return }
+        let panel = question.panel!
         panel.parent?.removeChildWindow(panel)
-        floatingQuestion.hide()
+        question.hide()
+        pinnedImages.setQuestionVisible(false, for: id)
     }
     private func leaveCurrentImage() {
         if let id = activePin {
             savedChats[id] = PinChat(file: selectedURL, imageLabel: imageLabel.stringValue,
                                      mainDraft: input.string, transcript: NSAttributedString(attributedString: transcript.attributedString()),
-                                     panel: floatingQuestion.snapshot(), pendingImage: pendingImage,
+                                     pendingImage: pendingImage,
                                      message: status.stringValue, latestAnswer: lastAnswer)
+            if floatingQuestion?.hasPersistentAnswer != true { hidePinQuestion(id) }
         } else {
             discardFile(selectedURL)
         }
-        hidePinQuestion()
         activePin = nil
         selectedURL = nil
     }
-    private func showPinQuestion(_ id: UUID, image: NSImage, state: FloatingQuestionState) {
+    private func showPinQuestion(_ id: UUID, image: NSImage, state: FloatingQuestionState = .init()) {
         guard let position = pinnedImages.geometry(for: id),
               let parent = pinnedImages.window(for: id) else { return }
-        let panel = floatingQuestion.panel!
+        let question: FloatingQuestionController
+        if let existing = pinQuestions[id] {
+            question = existing
+        } else {
+            question = FloatingQuestionController(state: state)
+            pinQuestions[id] = question
+            let select: () -> Bool = { [weak self] in
+                guard let self, !self.captureActive else { return false }
+                if self.activePin == id { return true }
+                guard !self.busy, self.pinnedImages.window(for: id) != nil else { return false }
+                self.selectPin(id, image: image)
+                return self.activePin == id
+            }
+            question.canInteract = select
+            question.onSubmit = { [weak self] text in self?.submitQuestion(text) }
+            question.onCancel = { [weak self] in
+                if self?.activePin == id { self?.cancel() }
+            }
+            question.onCapture = { [weak self] in self?.startCapture() }
+            question.onPin = { [weak self] in if select() { self?.pinSelectedImage() } }
+            question.onMainWindow = { [weak self] in if select() { self?.showMainWindow() } }
+            question.onReconnect = { [weak self] in if select() { self?.reconnect() } }
+            question.onDismiss = { [weak self] in self?.hidePinQuestion(id) }
+        }
+        let panel = question.panel!
         if panel.parent !== parent {
-            panel.parent?.removeChildWindow(panel)
             parent.addChildWindow(panel, ordered: .above)
         }
-        floatingQuestion.show(image: image, rect: position.rect, visibleFrame: position.visibleFrame, state: state)
+        question.show(rect: position.rect, visibleFrame: position.visibleFrame)
         pinnedImages.setQuestionVisible(true, for: id)
     }
     private func selectPin(_ id: UUID, image: NSImage) {
         guard !captureActive else { return }
         if activePin == id {
-            showPinQuestion(id, image: image, state: floatingQuestion.snapshot())
+            showPinQuestion(id, image: image)
             return
         }
         guard !busy else { NSSound.beep(); return }
@@ -600,10 +628,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             lastAnswer = chat.latestAnswer
             pendingImage = chat.pendingImage
             status.stringValue = chat.message
-            showPinQuestion(id, image: image, state: chat.panel)
+            showPinQuestion(id, image: image)
         } else {
             // Pin first: even a crop too large for the model remains usable on the desktop.
-            showPinQuestion(id, image: image, state: .init())
+            showPinQuestion(id, image: image)
             prepareImage(image, name: "置顶截图")
         }
         updateControls()
@@ -620,29 +648,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         captureController.onError = { [weak self] message in
             guard let self = self else { return }
             self.restoreAfterCapture()
-            self.showMainWindow()
             let alert = NSAlert()
             alert.messageText = "暂时无法截图"
             alert.informativeText = message
             alert.addButton(withTitle: "知道了")
-            alert.beginSheetModal(for: self.window)
+            if self.window.isVisible {
+                alert.beginSheetModal(for: self.window)
+            } else {
+                NSApp.activate(ignoringOtherApps: true)
+                alert.runModal()
+            }
         }
-        floatingQuestion.onSubmit = { [weak self] in self?.submitQuestion($0) }
-        floatingQuestion.onCancel = { [weak self] in self?.cancel() }
-        floatingQuestion.onCapture = { [weak self] in self?.startCapture() }
-        floatingQuestion.onPin = { [weak self] in self?.pinSelectedImage() }
-        floatingQuestion.onMainWindow = { [weak self] in self?.showMainWindow() }
-        floatingQuestion.onReconnect = { [weak self] in self?.reconnect() }
-        floatingQuestion.onDismiss = { [weak self] in self?.hidePinQuestion() }
         pinnedImages.onAsk = { [weak self] id, image, _, _ in self?.selectPin(id, image: image) }
         pinnedImages.onGeometryChange = { [weak self] id, rect, visible in
-            guard let self, id == self.activePin else { return }
-            self.floatingQuestion.updateAnchor(rect: rect, visibleFrame: visible)
+            self?.pinQuestions[id]?.updateAnchor(rect: rect, visibleFrame: visible)
         }
         pinnedImages.onClose = { [weak self] id in
             guard let self = self else { return }
+            self.hidePinQuestion(id)
+            self.pinQuestions.removeValue(forKey: id)
             if id == self.activePin {
-                self.hidePinQuestion()
                 self.activePin = nil // Its current conversation is still available in the main window.
             }
             if let chat = self.savedChats.removeValue(forKey: id) { self.discardFile(chat.file) }
@@ -651,7 +676,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         item.button?.image = NSImage(systemSymbolName: "viewfinder", accessibilityDescription: "ScreenAsk 截图与贴图")
         item.button?.toolTip = "ScreenAsk · 截图与贴图"
         let menu = NSMenu()
-        for (title, action) in [("截图提问", #selector(startCapture)), ("显示主窗口", #selector(showMainWindow)), ("关闭全部贴图", #selector(closePins))] {
+        for (title, action) in [("截图提问", #selector(startCapture)), ("打开主窗口", #selector(showMainWindow)), ("关闭全部贴图", #selector(closePins))] {
             let entry = menu.addItem(withTitle: title, action: action, keyEquivalent: "")
             entry.target = self
         }
@@ -685,10 +710,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     @objc func startCapture() {
         guard !busy, !captureActive else { NSSound.beep(); return }
         restoreMainAfterCapture = window.isVisible
-        restoreFloatingAfterCapture = floatingQuestion.isVisible
+        restoreFloatingAfterCapture = floatingQuestion?.isVisible == true
         captureActive = true
         window.orderOut(nil)
-        hidePinQuestion()
+        // ScreenCaptureKit excludes our windows. Visible answers can stay with their pins.
         updateControls()
         // Let the menu and app windows disappear before freezing the displays.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in self?.captureController.start() }
@@ -701,13 +726,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             if restoreFloatingAfterCapture { window.orderFront(nil) } else { showMainWindow() }
         }
         if restoreFloatingAfterCapture, let id = activePin, let image = preview.image {
-            showPinQuestion(id, image: image, state: floatingQuestion.snapshot())
+            showPinQuestion(id, image: image)
         }
         if let previous, !previous.isTerminated { previous.activate() }
         updateControls()
     }
     @objc func showMainWindow() {
+        NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
+        if window.isMiniaturized { window.deminiaturize(nil) }
         window.makeKeyAndOrderFront(nil)
     }
     @objc func pinSelectedImage() {
@@ -727,10 +754,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         }
     }
     @objc func closePins() { pinnedImages.closeAll() }
-    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool { showMainWindow(); return true }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool { false }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        if sender === window { window.orderOut(nil); return false }
+        if sender === window {
+            window.orderOut(nil)
+            NSApp.setActivationPolicy(.accessory)
+            return false
+        }
         return true
     }
     func applicationWillTerminate(_ notification: Notification) {

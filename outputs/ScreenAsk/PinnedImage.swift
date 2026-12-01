@@ -43,7 +43,6 @@ private final class PinnedImagePanel: NSPanel {
 
 private final class PinnedImageView: NSImageView {
     var onZoom: ((CGFloat) -> Void)?
-    var onRestore: (() -> Void)?
     var questionVisible = false { didSet { needsLayout = true } }
     let ask = NSButton()
     let more = NSButton()
@@ -59,7 +58,7 @@ private final class PinnedImageView: NSImageView {
         imageScaling = .scaleProportionallyUpOrDown
         isEditable = false
         setAccessibilityLabel("置顶贴图")
-        setAccessibilityHelp("拖动移动，滚轮缩放，双击恢复大小，右键显示更多操作，Esc 关闭。")
+        setAccessibilityHelp("拖动移动，滚轮缩放，双击或按 Esc 关闭这张贴图和它的回答。右键显示更多操作。")
         controls.material = .popover
         controls.blendingMode = .withinWindow
         controls.state = .active
@@ -107,10 +106,13 @@ private final class PinnedImageView: NSImageView {
     override func mouseExited(with event: NSEvent) { pointerInside = false }
 
     override func mouseDown(with event: NSEvent) {
+        if event.clickCount == 2 {
+            window?.close()
+            return
+        }
         window?.makeKey()
         window?.makeFirstResponder(self)
-        if event.clickCount == 2 { onRestore?() }
-        else { window?.performDrag(with: event) }
+        window?.performDrag(with: event)
     }
 
     override func scrollWheel(with event: NSEvent) {
@@ -162,7 +164,6 @@ private final class PinnedImageWindow: NSObject, NSWindowDelegate {
         panel.contentView = imageView
         imageView.image = image
         imageView.onZoom = { [weak self] factor in self?.zoom(by: factor) }
-        imageView.onRestore = { [weak self] in self?.restoreSize(nil) }
         imageView.ask.target = self
         imageView.ask.action = #selector(askAboutImage(_:))
         imageView.more.target = self
@@ -191,14 +192,14 @@ private final class PinnedImageWindow: NSObject, NSWindowDelegate {
             ("提问", #selector(askAboutImage(_:))),
             ("复制图片", #selector(copyImage(_:))),
             ("保存 PNG…", #selector(saveImage(_:))),
-            ("恢复原始大小（双击）", #selector(restoreSize(_:)))
+            ("恢复原始大小", #selector(restoreSize(_:)))
         ]
         for (title, action) in actions {
             let item = menu.addItem(withTitle: title, action: action, keyEquivalent: "")
             item.target = self
         }
         menu.addItem(.separator())
-        let close = menu.addItem(withTitle: "关闭贴图（Esc）", action: #selector(closeImage(_:)), keyEquivalent: "")
+        let close = menu.addItem(withTitle: "关闭贴图（双击或 Esc）", action: #selector(closeImage(_:)), keyEquivalent: "")
         close.target = self
         return menu
     }

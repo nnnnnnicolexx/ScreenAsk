@@ -2,11 +2,9 @@
 
 [简体中文](README.md) · **English**
 
-**Keep several screenshots on screen, ask AI about each one, and switch between their answers to compare the results.**
+**Pin several screenshots, ask AI about each one, and compare the answers side by side.**
 
-Pin the screenshots side by side over the app you’re using. Type a question beside one and watch the answer appear as the AI writes. Each pin keeps its own conversation. After one answer finishes, you can ask about another pin, then return to the first to check a detail or follow up.
-
-[![ScreenAsk lets you keep several screenshots pinned, ask about each in turn, and revisit their answers.](docs/images/screenask-multiple-en.png)](docs/images/screenask-multiple-en.png)
+Type a question beside a screenshot without opening a separate AI chat. Once the first answer is ready, capture another part of your screen or ask about another pin. The first answer stays beside its screenshot.
 
 ## Ask about several screenshots and compare the answers
 
@@ -14,11 +12,11 @@ Pin the screenshots side by side over the app you’re using. Type a question be
 
 **Ask beside the image.** Each pin has its own question field at the lower right. Type a question and press Return. The field becomes an answer that appears as the AI writes, with the original still visible beside it.
 
-**Use the same question across the screenshots.** Ask about the first image, wait for the answer, then move to the next. Using the same question and requested format makes it easier to compare the answers. Switch between pins to check where the results agree and where they differ.
+**Read the answers side by side.** Ask about one pin at a time. As the second answer appears, the first stays in view beside its own screenshot. Drag the pins to arrange the images and their answers where you can compare them.
 
-**Pick up each conversation where you left it.** Returning to a pin restores its last answer and any question you had started typing. Click **追问** (follow up) to keep discussing that image.
+**Follow up on any screenshot.** Click **追问** (follow up) beside an answer to keep discussing that image. The answers on your other pins stay visible.
 
-**Use the results in your work.** Copy an answer from the **…** menu, or hide the question panel and leave the images above the app you're using while you write. The current version generates one answer at a time. Switch pins to view their respective results.
+**Make room when you need it.** Press **Esc** in an answer panel to hide it and keep the screenshot pinned. Click **提问** (ask) on the pin to reopen the panel, or use the panel’s **…** menu to copy the answer. Double-click a screenshot to close that pin and its answer together.
 
 ## What it looks like
 
@@ -29,6 +27,13 @@ The question field opens beside the selected screenshot. Here the reader asks �
 Press **Return** and the answer appears in the same spot. The original stays visible beside it.
 
 ![The question field now shows the answer and a follow-up button beside the same screenshot.](docs/images/answer-beside-headline.png)
+
+<details>
+<summary>Earlier multi-pin workflow</summary>
+
+![An earlier version switched between pins to show each answer.](docs/images/screenask-multiple-en.png)
+
+</details>
 
 ## Try it on a Mac
 
@@ -43,11 +48,11 @@ open outputs/ScreenAsk/ScreenAsk.app
 
 To ask questions, you need an internet connection and a local Codex login with access to a model that accepts images.
 
-1. Open `outputs/ScreenAsk/ScreenAsk.app` and wait for **已连接当前 Codex 账号** (Codex account connected).
+1. Open `outputs/ScreenAsk/ScreenAsk.app`. Its icon appears in the Mac menu bar.
 2. Choose **截图提问** (capture and ask) from the menu bar. Drag to select a region and release to pin it. Repeat to pin another. On first capture, allow ScreenAsk in **System Settings → Privacy & Security → Screen & System Audio Recording**, then quit and reopen it.
-3. Hover over the pin you want and click **提问** (ask) to open its conversation. Press **Return** to send, or click **追问** (follow up) to continue.
+3. Type in the field beside the screenshot and press **Return**. Click **追问** (follow up) to continue.
 
-Already have an image? Drop it into the main window or click **粘贴截图** (paste screenshot), then choose **贴图置顶** (pin image).
+To use an existing image, choose **… → 打开主窗口** (open main window) in a pin’s question panel. If you have no pins, choose **打开主窗口** from the menu bar. Select, drop, or paste an image into the main window, then click **贴图置顶** (pin image).
 
 <details>
 <summary>Shortcuts, privacy, and setup</summary>
@@ -58,6 +63,8 @@ Already have an image? Drop it into the main window or click **粘贴截图** (p
 - **Requirements and plans.** The app uses `/usr/bin/python3`. A Windows app and company-managed model settings are planned.
 
 The build script targets the architecture of the Mac running it.
+
+Quit ScreenAsk before installing an update. To build a separate copy during a session, set `SCREENASK_BUILD_DIR` to another output directory. The default ad hoc signature can cause macOS to ask for screen recording access again after a code change. If you have an Apple code-signing certificate, set `SCREENASK_SIGNING_IDENTITY` to its full name or SHA-1 hash and use the same identity for subsequent builds.
 
 [Source code](outputs/ScreenAsk/) · [Full usage notes (Chinese)](outputs/ScreenAsk/使用说明.txt)
 

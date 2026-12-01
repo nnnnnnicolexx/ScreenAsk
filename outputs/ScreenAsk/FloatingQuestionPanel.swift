@@ -1,7 +1,7 @@
 import AppKit
 
 /// AppKit screen coordinates have their origin at the bottom left.
-func questionPanelFrame(selection: NSRect, visible: NSRect, size: NSSize) -> NSRect {
+func questionPanelFrame(selection: NSRect, visible: NSRect, size: NSSize, minimumHeight: CGFloat = 46) -> NSRect {
     let gap: CGFloat = 6
     let usable = visible.insetBy(dx: min(gap, visible.width / 4),
                                  dy: min(gap, visible.height / 4))
@@ -13,7 +13,7 @@ func questionPanelFrame(selection: NSRect, visible: NSRect, size: NSSize) -> NSR
         // Keep the right edges aligned when placing the control under the pin.
         x = selection.maxX - width
         let spaceBelow = selection.minY - gap - usable.minY
-        if spaceBelow >= min(46, height) {
+        if spaceBelow >= min(minimumHeight, height) {
             // Keep the top of the answer where the input started and scroll if necessary.
             height = min(height, spaceBelow)
             y = selection.minY - gap - height
@@ -29,7 +29,6 @@ func questionPanelFrame(selection: NSRect, visible: NSRect, size: NSSize) -> NSR
 }
 
 struct FloatingQuestionState {
-    var draft = ""
     var latestQuestion = ""
     var latestAnswer = ""
     var errorMessage = ""
@@ -70,6 +69,7 @@ private final class CornerSurface: NSVisualEffectView {
 }
 
 final class FloatingQuestionController: NSObject, NSTextViewDelegate {
+    var canInteract: (() -> Bool)?
     var onSubmit: ((String) -> Void)?
     var onCancel: (() -> Void)?
     var onCapture: (() -> Void)?
@@ -86,16 +86,23 @@ final class FloatingQuestionController: NSObject, NSTextViewDelegate {
     private let placeholder = NSTextField(labelWithString: "提问…")
     private let primary = NSButton()
     private let more = NSButton()
-    private var active = FloatingQuestionState()
+    private var composerTop: NSLayoutConstraint!
+    private var answerBottom: NSLayoutConstraint!
+    private var buttonsTop: NSLayoutConstraint!
+    private var active: FloatingQuestionState
     private var ready = false
     private var busy = false
+    private var blocked = false
     private var statusMessage = ""
     private var anchor = NSRect.zero
     private var visible = NSRect.zero
     private var hasImage = false
     var isVisible: Bool { panel.isVisible }
+    var hasPersistentAnswer: Bool { !active.latestAnswer.isEmpty || !active.errorMessage.isEmpty }
+    private var composingFollowUp: Bool { !active.showsAnswer && hasPersistentAnswer }
 
-    override init() {
+    init(state: FloatingQuestionState = .init()) {
+        active = state
         super.init()
         panel = QuestionPanel(contentRect: NSRect(x: 0, y: 0, width: 320, height: 46),
                               styleMask: [.borderless, .nonactivatingPanel],
@@ -111,7 +118,7 @@ final class FloatingQuestionController: NSObject, NSTextViewDelegate {
         panel.backgroundColor = .clear
         panel.hasShadow = true
         panel.animationBehavior = .none
-        panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.dismiss = { [weak self] in self?.dismiss() }
 
         let surface = CornerSurface()
@@ -158,9 +165,12 @@ final class FloatingQuestionController: NSObject, NSTextViewDelegate {
         setIcon(more, symbol: "ellipsis", label: "更多操作")
         more.contentTintColor = .secondaryLabelColor
         more.toolTip = "更多操作"
+        buttonsTop = more.topAnchor.constraint(equalTo: surface.topAnchor, constant: 9)
+        composerTop = composerScroll.topAnchor.constraint(equalTo: surface.topAnchor, constant: 12)
+        answerBottom = answerScroll.bottomAnchor.constraint(equalTo: surface.bottomAnchor, constant: -9)
         NSLayoutConstraint.activate([
+            buttonsTop, composerTop, answerBottom,
             more.trailingAnchor.constraint(equalTo: surface.trailingAnchor, constant: -7),
-            more.topAnchor.constraint(equalTo: surface.topAnchor, constant: 9),
             more.widthAnchor.constraint(equalToConstant: 27),
             more.heightAnchor.constraint(equalToConstant: 27),
             primary.trailingAnchor.constraint(equalTo: more.leadingAnchor, constant: -2),
@@ -168,14 +178,14 @@ final class FloatingQuestionController: NSObject, NSTextViewDelegate {
             primary.widthAnchor.constraint(equalToConstant: 36),
             primary.heightAnchor.constraint(equalToConstant: 27),
             placeholder.leadingAnchor.constraint(equalTo: surface.leadingAnchor, constant: 13),
-            placeholder.topAnchor.constraint(equalTo: surface.topAnchor, constant: 14)
+            placeholder.topAnchor.constraint(equalTo: composerScroll.topAnchor, constant: 2),
+            composerScroll.bottomAnchor.constraint(equalTo: surface.bottomAnchor, constant: -9),
+            answerScroll.topAnchor.constraint(equalTo: surface.topAnchor, constant: 12)
         ])
         for scroll in [composerScroll, answerScroll] {
             NSLayoutConstraint.activate([
                 scroll.leadingAnchor.constraint(equalTo: surface.leadingAnchor, constant: 10),
-                scroll.trailingAnchor.constraint(equalTo: primary.leadingAnchor, constant: -4),
-                scroll.topAnchor.constraint(equalTo: surface.topAnchor, constant: 12),
-                scroll.bottomAnchor.constraint(equalTo: surface.bottomAnchor, constant: -9)
+                scroll.trailingAnchor.constraint(equalTo: primary.leadingAnchor, constant: -4)
             ])
         }
         render()
@@ -206,20 +216,10 @@ final class FloatingQuestionController: NSObject, NSTextViewDelegate {
         button.setAccessibilityLabel(label)
     }
 
-    func snapshot() -> FloatingQuestionState {
-        var state = active
-        state.draft = composer.string
-        return state
-    }
-
-    func show(image: NSImage, rect: NSRect, visibleFrame: NSRect,
-              state: FloatingQuestionState = .init()) {
-        active = state
-        composer.string = state.draft
+    func show(rect: NSRect, visibleFrame: NSRect) {
         hasImage = true
         anchor = rect
         visible = visibleFrame
-        render()
         resize()
         panel.makeKeyAndOrderFront(nil)
         focus()
@@ -233,22 +233,16 @@ final class FloatingQuestionController: NSObject, NSTextViewDelegate {
 
     func hide() { panel.orderOut(nil) }
 
-    func restore() {
-        guard hasImage else { return }
-        resize()
-        panel.makeKeyAndOrderFront(nil)
-        focus()
-    }
-
-    func focus() {
+    private func focus() {
         guard isVisible else { return }
         panel.makeFirstResponder(active.showsAnswer ? answer : composer)
     }
 
-    func setState(ready: Bool, busy: Bool, message: String) {
-        let controlsChanged = self.ready != ready || self.busy != busy
+    func setState(ready: Bool, busy: Bool, message: String, blocked: Bool = false) {
+        let controlsChanged = self.ready != ready || self.busy != busy || self.blocked != blocked || statusMessage != message
         self.ready = ready
         self.busy = busy
+        self.blocked = blocked
         statusMessage = message
         if controlsChanged {
             if active.showsAnswer && active.latestAnswer.isEmpty { updateAnswerText() }
@@ -301,9 +295,11 @@ final class FloatingQuestionController: NSObject, NSTextViewDelegate {
 
     private func render() {
         composerScroll.isHidden = active.showsAnswer
-        answerScroll.isHidden = !active.showsAnswer
+        answerScroll.isHidden = !active.showsAnswer && !composingFollowUp
+        placeholder.stringValue = composingFollowUp ? "追问…" : "提问…"
+        composer.setAccessibilityPlaceholderValue(placeholder.stringValue)
         placeholder.isHidden = active.showsAnswer || !composer.string.isEmpty
-        if active.showsAnswer { updateAnswerText() }
+        if !answerScroll.isHidden { updateAnswerText() }
         updateControls()
     }
 
@@ -324,17 +320,25 @@ final class FloatingQuestionController: NSObject, NSTextViewDelegate {
     private func resize() {
         guard visible.width > 0, visible.height > 0 else { return }
         let width = min(320, max(1, visible.width - 12))
-        // Clip the measurement to the maximum body height. Extra lines remain scrollable.
-        let text = active.showsAnswer ? answer.string : composer.string
         let bodyWidth = max(12, width - 94)
-        let limit: CGFloat = active.showsAnswer ? 185 : 78
-        let measure = (text as NSString).boundingRect(
-            with: NSSize(width: bodyWidth, height: limit),
-            options: [.usesLineFragmentOrigin, .usesFontLeading],
-            attributes: [.font: NSFont.systemFont(ofSize: 14)], context: nil)
-        let bodyHeight = min(limit, ceil(measure.height) + 5)
-        let size = NSSize(width: width, height: max(46, bodyHeight + 22))
-        let frame = questionPanelFrame(selection: anchor, visible: visible, size: size)
+        // Each text area can scroll independently when the edge of the screen limits its height.
+        func textHeight(_ text: String, limit: CGFloat) -> CGFloat {
+            let measure = (text as NSString).boundingRect(
+                with: NSSize(width: bodyWidth, height: limit),
+                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                attributes: [.font: NSFont.systemFont(ofSize: 14)], context: nil)
+            return max(24, min(limit, ceil(measure.height) + 5))
+        }
+        let composerHeight = composerScroll.isHidden ? 0 : textHeight(composer.string, limit: 78)
+        let answerHeight = answerScroll.isHidden ? 0 : textHeight(answer.string, limit: 185)
+        let gap: CGFloat = composingFollowUp ? 10 : 0
+        let size = NSSize(width: width, height: composerHeight + answerHeight + gap + 22)
+        let frame = questionPanelFrame(selection: anchor, visible: visible, size: size,
+                                       minimumHeight: composingFollowUp ? 80 : 46)
+        let footerHeight = composingFollowUp ? min(composerHeight, max(24, frame.height - 56)) : 0
+        composerTop.constant = composingFollowUp ? frame.height - 9 - footerHeight : 12
+        buttonsTop.constant = composingFollowUp ? composerTop.constant - 3 : 9
+        answerBottom.constant = -9 - footerHeight - gap
         if panel.frame != frame { panel.setFrame(frame, display: isVisible) }
     }
 
@@ -342,7 +346,7 @@ final class FloatingQuestionController: NSObject, NSTextViewDelegate {
         if !active.showsAnswer {
             setIcon(primary, symbol: "arrow.up.circle.fill", label: "发送")
             primary.contentTintColor = .controlAccentColor
-            primary.isEnabled = ready && !busy && !composer.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            primary.isEnabled = ready && !busy && !blocked && !composer.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             primary.toolTip = ready ? "发送问题和截图给当前 Codex 账号的模型（回车）" : statusMessage
         } else if busy {
             setIcon(primary, symbol: "stop.circle", label: "停止回答")
@@ -356,7 +360,7 @@ final class FloatingQuestionController: NSObject, NSTextViewDelegate {
             primary.font = .systemFont(ofSize: 12, weight: .medium)
             primary.setAccessibilityLabel(primary.title)
             primary.contentTintColor = .secondaryLabelColor
-            primary.isEnabled = true
+            primary.isEnabled = !blocked
             primary.toolTip = active.errorMessage.isEmpty ? "继续提问" : "重新输入或连接"
         }
     }
@@ -376,11 +380,17 @@ final class FloatingQuestionController: NSObject, NSTextViewDelegate {
 
     private func submit() {
         let question = composer.string.trimmingCharacters(in: .whitespacesAndNewlines)
-        if ready && !busy && !active.showsAnswer && !question.isEmpty { onSubmit?(question) }
+        guard ready, !busy, !blocked, !active.showsAnswer, !question.isEmpty,
+              canInteract?() != false else { return }
+        onSubmit?(question)
     }
 
     @objc private func followUp() {
-        guard !busy else { return }
+        guard !busy, !blocked, canInteract?() != false else { return }
+        beginComposing()
+    }
+
+    private func beginComposing() {
         active.showsAnswer = false
         render()
         resize()
@@ -388,12 +398,12 @@ final class FloatingQuestionController: NSObject, NSTextViewDelegate {
     }
 
     @objc private func retry() {
-        guard !busy else { return }
+        guard !busy, !blocked, canInteract?() != false else { return }
         if !active.latestQuestion.isEmpty, composer.string.isEmpty {
             composer.string = active.latestQuestion
         }
         if !ready { onReconnect?() }
-        followUp()
+        beginComposing()
     }
 
     @objc private func showAnswer() {
@@ -415,17 +425,17 @@ final class FloatingQuestionController: NSObject, NSTextViewDelegate {
         let menu = NSMenu(title: "更多操作")
         menu.autoenablesItems = false
         if active.showsAnswer {
-            add("继续提问", #selector(followUp), enabled: !busy, to: menu)
-        } else if !active.latestAnswer.isEmpty || !active.errorMessage.isEmpty {
-            add("查看上次回答", #selector(showAnswer), to: menu)
+            add("继续提问", #selector(followUp), enabled: !busy && !blocked, to: menu)
+        } else if composingFollowUp {
+            add("收起追问输入框", #selector(showAnswer), to: menu)
         }
         add("复制回答", #selector(copyAnswer), enabled: !active.latestAnswer.isEmpty, to: menu)
         if busy && active.showsAnswer { add("停止回答", #selector(stopAnswer), to: menu) }
-        if !ready { add("重新连接", #selector(reconnect), enabled: !busy, to: menu) }
+        if !ready { add("重新连接", #selector(reconnect), enabled: !busy && !blocked, to: menu) }
         menu.addItem(.separator())
-        add("再贴一份", #selector(pinImage), to: menu)
-        add("重新截图", #selector(capture), enabled: !busy, to: menu)
-        add("打开主窗口", #selector(showMain), to: menu)
+        add("再贴一份", #selector(pinImage), enabled: !blocked, to: menu)
+        add("重新截图", #selector(capture), enabled: !busy && !blocked, to: menu)
+        add("打开主窗口", #selector(showMain), enabled: !blocked, to: menu)
         add("收起问答", #selector(dismiss), to: menu)
         menu.addItem(.separator())
         if !statusMessage.isEmpty { add(statusMessage, nil, enabled: false, to: menu) }
