@@ -24,7 +24,13 @@ final class PinnedImageController {
 
     func geometry(for id: UUID) -> (rect: NSRect, visibleFrame: NSRect)? { pins[id]?.geometry }
     func window(for id: UUID) -> NSWindow? { pins[id]?.panel }
+    func visibleFrames(excluding id: UUID) -> [NSRect] {
+        pins.compactMap { otherID, pin in
+            otherID != id && pin.panel.isVisible ? pin.panel.frame : nil
+        }
+    }
     func setQuestionVisible(_ visible: Bool, for id: UUID) { pins[id]?.setQuestionVisible(visible) }
+    func setHighlighted(_ active: Bool, for id: UUID) { pins[id]?.setHighlighted(active) }
     func close(_ id: UUID) { pins[id]?.close() }
 
     func closeAll() {
@@ -44,6 +50,13 @@ private final class PinnedImagePanel: NSPanel {
 private final class PinnedImageView: NSImageView {
     var onZoom: ((CGFloat) -> Void)?
     var questionVisible = false { didSet { needsLayout = true } }
+    var associationHighlighted = false {
+        didSet {
+            guard associationHighlighted != oldValue else { return }
+            updateAssociationBorder()
+            setAccessibilityLabel(associationHighlighted ? "置顶贴图，与当前问答关联" : "置顶贴图")
+        }
+    }
     let ask = NSButton()
     let more = NSButton()
     private let controls = NSVisualEffectView()
@@ -57,6 +70,7 @@ private final class PinnedImageView: NSImageView {
         imageAlignment = .alignCenter
         imageScaling = .scaleProportionallyUpOrDown
         isEditable = false
+        wantsLayer = true
         setAccessibilityLabel("置顶贴图")
         setAccessibilityHelp("拖动移动，滚轮缩放，双击或按 Esc 关闭这张贴图和它的回答。右键显示更多操作。")
         controls.material = .popover
@@ -80,6 +94,20 @@ private final class PinnedImageView: NSImageView {
         }
     }
     required init?(coder: NSCoder) { fatalError() }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateAssociationBorder()
+    }
+
+    private func updateAssociationBorder() {
+        // Draw inside the image's bounds without changing its geometry or hit area.
+        // The accessibility label also identifies the association without relying on color.
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.borderColor = NSColor.controlAccentColor.cgColor
+        }
+        layer?.borderWidth = associationHighlighted ? 2 : 0
+    }
 
     override func layout() {
         super.layout()
@@ -177,7 +205,11 @@ private final class PinnedImageWindow: NSObject, NSWindowDelegate {
     }
     func show() { panel.orderFrontRegardless(); notifyGeometry() }
     func close() { panel.close() }
-    func setQuestionVisible(_ visible: Bool) { imageView.questionVisible = visible }
+    func setQuestionVisible(_ visible: Bool) {
+        imageView.questionVisible = visible
+        if !visible { setHighlighted(false) }
+    }
+    func setHighlighted(_ active: Bool) { imageView.associationHighlighted = active }
 
     private func notifyGeometry() {
         let current = geometry

@@ -8,6 +8,58 @@ struct ScreenSelection {
     let visibleFrame: NSRect
 }
 
+/// The UI can offer permission settings for permission failures without guessing
+/// from translated error text. Other failures only need the normal retry path.
+enum CaptureFailure: Error, LocalizedError, Equatable {
+    case unsupportedSystem
+    case permissionDenied
+    case permissionNotEffective
+    case displayConfigurationChanged
+    case timedOut
+    case noDisplay
+    case cropFailed
+    case captureFailed
+
+    var message: String {
+        switch self {
+        case .unsupportedSystem:
+            return "截图模式需要 macOS 14 或更新版本。仍可使用「选择截图」导入图片。"
+        case .permissionDenied:
+            return "请在「系统设置 → 隐私与安全性 → 屏幕与系统音频录制」中开启 ScreenAsk，然后按 F2 重试。如果系统要求重启，请退出并重新打开 ScreenAsk。"
+        case .permissionNotEffective:
+            return "macOS 仍未允许 ScreenAsk 截图。请确认录屏权限已开启，退出并重新打开 ScreenAsk，然后按 F2 重试。"
+        case .displayConfigurationChanged:
+            return "显示器设置已改变，请重新进入截图模式。"
+        case .timedOut:
+            return "准备截图超时，请重试。若仍超时，请退出并重新打开 ScreenAsk。"
+        case .noDisplay:
+            return "没有找到可以截图的显示器，请重试。"
+        case .cropFailed:
+            return "无法裁剪选区，请重新截图。"
+        case .captureFailed:
+            return "暂时无法准备屏幕截图，请重试。若问题持续，请退出并重新打开 ScreenAsk。"
+        }
+    }
+
+    var requiresPermissionSettings: Bool {
+        self == .permissionDenied || self == .permissionNotEffective
+    }
+
+    var errorDescription: String? { message }
+
+    /// A ScreenCaptureKit denial after the native permission preflight/request
+    /// succeeds needs separate guidance from a request that was never approved.
+    @available(macOS 12.3, *)
+    init(captureError: Error) {
+        let error = captureError as NSError
+        if error.domain == SCStreamErrorDomain && error.code == SCStreamError.userDeclined.rawValue {
+            self = .permissionNotEffective
+        } else {
+            self = .captureFailed
+        }
+    }
+}
+
 /// Selection geometry is independent of the capture service, so scaling and
 /// multi-display coordinates can be checked without recording the user's screen.
 enum CaptureGeometry {
@@ -134,7 +186,7 @@ private final class CaptureView: NSView {
 final class CaptureController {
     var onComplete: ((ScreenSelection) -> Void)?
     var onCancel: (() -> Void)?
-    var onError: ((String) -> Void)?
+    var onError: ((CaptureFailure) -> Void)?
 
     private var windows: [NSWindow] = []
     private var generation: UUID?
@@ -146,13 +198,13 @@ final class CaptureController {
     func start() {
         guard generation == nil else { return }
         guard #available(macOS 14.0, *) else {
-            onError?("截图模式需要 macOS 14 或更新版本。仍可使用「选择截图」导入图片。")
+            onError?(.unsupportedSystem)
             return
         }
         // This invokes the normal macOS consent flow only on an explicit capture
         // action. It neither edits TCC nor opens/grants permissions by itself.
         guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
-            onError?("需要屏幕录制权限。请在「系统设置 → 隐私与安全性 → 屏幕与系统音频录制」中允许 ScreenAsk，然后重新打开应用并点击「截图提问」。")
+            onError?(.permissionDenied)
             return
         }
         let token = UUID()
@@ -166,10 +218,10 @@ final class CaptureController {
         }
         screenObserver = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
                                                                  object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.fail("显示器设置已改变，请重新进入截图模式。") }
+            Task { @MainActor in self?.fail(.displayConfigurationChanged) }
         }
         let deadline = DispatchWorkItem { [weak self] in
-            self?.fail("准备截图超时，请确认已允许 ScreenAsk 录制屏幕后重试。")
+            self?.fail(.timedOut)
         }
         timeout = deadline
         DispatchQueue.main.asyncAfter(deadline: .now() + 20, execute: deadline)
@@ -196,18 +248,13 @@ final class CaptureController {
                     guard self.generation == token, !Task.isCancelled else { return }
                     snapshots.append((screen, image))
                 }
-                guard !snapshots.isEmpty else { self.fail("没有找到可以截图的显示器，请重试。"); return }
+                guard !snapshots.isEmpty else { self.fail(.noDisplay); return }
                 self.timeout?.cancel()
                 self.timeout = nil
                 self.showOverlays(snapshots)
             } catch {
                 guard let self = self, self.generation == token, !Task.isCancelled else { return }
-                let error = error as NSError
-                if error.domain == SCStreamErrorDomain && error.code == -3801 {
-                    self.fail("屏幕录制权限尚未生效。请在系统设置中允许 ScreenAsk，然后退出并重新打开应用。")
-                } else {
-                    self.fail("无法准备屏幕截图，请检查屏幕录制权限后重试。若使用受保护的视频内容，请换一个区域。")
-                }
+                self.fail(CaptureFailure(captureError: error))
             }
         }
     }
@@ -231,7 +278,7 @@ final class CaptureController {
                 let pixelRect = CaptureGeometry.pixelRect(localRect, logicalSize: view.bounds.size,
                                                           imageWidth: image.width, imageHeight: image.height)
                 guard let cropped = image.cropping(to: pixelRect), cropped.width > 0, cropped.height > 0 else {
-                    self.fail("无法裁剪选区，请重新截图。")
+                    self.fail(.cropFailed)
                     return
                 }
                 let result = ScreenSelection(image: NSImage(cgImage: cropped, size: localRect.size),
@@ -258,10 +305,10 @@ final class CaptureController {
         onCancel?()
     }
 
-    private func fail(_ message: String) {
+    private func fail(_ failure: CaptureFailure) {
         guard generation != nil else { return }
         closeOverlays()
-        onError?(message)
+        onError?(failure)
     }
 
     private func closeOverlays() {

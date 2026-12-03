@@ -57,13 +57,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     var backendInput: FileHandle?
     var buffer = Data()
     var ready = false
-    var busy = false
     var selectedURL: URL?
     var pendingImage = false
     var lastAnswer = ""
-    var currentID = ""
+    private struct QuestionRequest {
+        let id = UUID().uuidString
+        let file: URL
+        let text: String
+        var cancelling = false
+    }
+    // The backend handles one request at a time. Selection and capture never own that request.
+    private var runningRequest: QuestionRequest?
+    private var waitingRequests: [QuestionRequest] = []
+    var busy: Bool { runningRequest != nil }
+    var currentID: String { runningRequest?.id ?? "" }
     var shuttingDown = false
-    var reportedFailure = false
+    private var connectionError: String?
     let captureController = CaptureController()
     let captureHotKey = CaptureHotKey()
     let captureHint = NSTextField(wrappingLabelWithString: "")
@@ -77,7 +86,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         var file: URL?
         var imageLabel: String
         var mainDraft: String
-        var transcript: NSAttributedString
+        var transcript: NSMutableAttributedString
         var pendingImage: Bool
         var message: String
         var latestAnswer: String
@@ -89,6 +98,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     var restoreMainAfterCapture = false
     var restoreFloatingAfterCapture = false
     var pinButton: NSButton!
+    private static let imagePreparedMessage = "截图已准备好。输入问题后点击发送。"
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         buildMenu()
@@ -302,20 +312,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         transcript.string = "按 F2 框选，松开后截图会自动置顶。\n\n在贴图右下角输入问题，可以翻译、提取文字或拟一段回复。\n\n想先看看效果？点击「使用示例图」。"
     }
     func append(_ text: String, bold: Bool = false, color: NSColor = .labelColor) {
+        let atEnd = transcript.enclosingScrollView.map {
+            transcript.bounds.maxY - $0.documentVisibleRect.maxY < 24
+        } ?? true
+        transcript.textStorage?.append(transcriptText(text, bold: bold, color: color))
+        if atEnd { transcript.scrollToEndOfDocument(nil) }
+    }
+    private func transcriptText(_ text: String, bold: Bool = false, color: NSColor = .labelColor) -> NSAttributedString {
         let style = NSMutableParagraphStyle()
         style.lineSpacing = 5
-        transcript.textStorage?.append(NSAttributedString(string: text, attributes: [.font: NSFont.systemFont(ofSize: 15, weight: bold ? .semibold : .regular), .foregroundColor: color, .paragraphStyle: style]))
-        transcript.scrollToEndOfDocument(nil)
+        return NSAttributedString(string: text, attributes: [.font: NSFont.systemFont(ofSize: 15, weight: bold ? .semibold : .regular), .foregroundColor: color, .paragraphStyle: style])
     }
     func startBackend() {
         ready = false
-        reportedFailure = false
+        connectionError = nil
         status.stringValue = "正在连接 Codex…"
         retryButton.isHidden = true
         spinner.startAnimation(nil)
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        guard let backendURL = Bundle.main.url(forResource: "backend", withExtension: "py") else { fail("缺少模型连接程序，请重新构建试用版。"); return }
+        guard let backendURL = Bundle.main.url(forResource: "backend", withExtension: "py") else {
+            failConnection("缺少模型连接程序，请重新构建试用版。")
+            return
+        }
         process.arguments = ["-u", backendURL.path]
         process.currentDirectoryURL = Bundle.main.resourceURL
         var environment = ProcessInfo.processInfo.environment
@@ -344,11 +363,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             DispatchQueue.main.async {
                 guard let self = self, self.backend === process, !self.shuttingDown else { return }
                 self.ready = false
-                if !self.reportedFailure { self.fail("连接已关闭。请确认 Codex 已登录，再点击「重新连接」。") }
+                if self.connectionError == nil {
+                    self.failConnection("连接已关闭。请确认 Codex 已登录，再点击「重新连接」。")
+                }
             }
         }
         backend = process
-        do { try process.run() } catch { fail("无法启动连接程序：\(error.localizedDescription)") }
+        do { try process.run() } catch { failConnection("无法启动连接程序：\(error.localizedDescription)") }
         updateControls()
     }
     func consume(_ data: Data) {
@@ -360,38 +381,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             switch type {
             case "ready":
                 ready = true
-                reportedFailure = false
-                status.stringValue = "已连接当前 Codex 账号"
-                spinner.stopAnimation(nil)
+                connectionError = nil
+                status.stringValue = selectedURL == nil ? "已连接当前 Codex 账号" : "截图已准备好，可以提问"
                 retryButton.isHidden = true
             case "delta":
-                guard object["id"] as? String == currentID else { continue }
-                let delta = object["text"] as? String ?? ""
-                lastAnswer += delta
-                append(delta)
-                floatingQuestion?.appendAnswer(delta)
-                status.stringValue = "正在回答…"
+                guard let request = runningRequest, object["id"] as? String == currentID,
+                      !request.cancelling, let delta = object["text"] as? String else { continue }
+                receiveAnswer(delta, for: request)
             case "done":
-                guard object["id"] as? String == currentID else { continue }
-                if let text = object["text"] as? String, lastAnswer.isEmpty {
-                    lastAnswer = text
-                    append(text)
-                    floatingQuestion?.appendAnswer(text)
+                guard let request = runningRequest, object["id"] as? String == currentID else { continue }
+                let cancelled = object["cancelled"] as? Bool == true
+                if !request.cancelling, let text = object["text"] as? String,
+                   let chat = chat(for: request.file), chat.latestAnswer.isEmpty {
+                    receiveAnswer(text, for: request)
                 }
-                busy = false
-                let cancelled = object["cancelled"] as? Bool ?? false
-                pendingImage = cancelled
-                spinner.stopAnimation(nil)
-                status.stringValue = cancelled ? "已停止；再次发送将基于本图开始新问答" : "已完成，可以继续追问"
-                append("\n\n")
-                currentID = ""
-                floatingQuestion?.finish()
-                if window.isKeyWindow { window.makeFirstResponder(input) }
+                finishRequest(request, cancelled: cancelled || request.cancelling, reloadImage: cancelled)
             case "error":
                 let message = object["message"] as? String ?? "请求失败，请重试。"
-                if let id = object["id"] as? String, id != currentID { continue }
-                pendingImage = selectedURL != nil
-                fail(message)
+                if let id = object["id"] as? String {
+                    guard let request = runningRequest, id == request.id else { continue }
+                    finishRequest(request, cancelled: request.cancelling, error: request.cancelling ? nil : message, reloadImage: true)
+                } else {
+                    failConnection(message)
+                }
             default: break
             }
             updateControls()
@@ -399,31 +411,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     }
     func command(_ value: [String: Any]) {
         guard let handle = backendInput, let data = try? JSONSerialization.data(withJSONObject: value) else { return }
-        do { try handle.write(contentsOf: data + Data([10])) } catch { fail("连接中断，请点击「重新连接」。") }
+        do { try handle.write(contentsOf: data + Data([10])) } catch {
+            if !shuttingDown { failConnection("连接中断，请点击「重新连接」。") }
+        }
     }
-    func fail(_ message: String) {
-        reportedFailure = true
-        busy = false
-        spinner.stopAnimation(nil)
-        status.stringValue = "未完成，请查看提示"
-        append("\n\(message)\n\n", color: .systemRed)
-        currentID = ""
-        floatingQuestion?.showError(message)
+    private func failConnection(_ message: String) {
+        ready = false
+        connectionError = message
+        let running = runningRequest
+        let waiting = waitingRequests
+        waitingRequests.removeAll()
+        if let running { finishRequest(running, cancelled: running.cancelling, error: running.cancelling ? nil : message, reloadImage: true) }
+        for request in waiting { finishRequest(request, error: message, reloadImage: true) }
+        if selectedURL == nil || (running?.file != selectedURL && !waiting.contains(where: { $0.file == selectedURL })) {
+            status.stringValue = message
+        }
         retryButton.isHidden = false
         updateControls()
     }
+    private func fail(_ message: String) {
+        status.stringValue = message
+        append("\n\(message)\n\n", color: .systemRed)
+        floatingQuestion?.showError(message)
+        updateControls()
+    }
     func updateControls() {
-        sendButton.isEnabled = ready && !busy && selectedURL != nil && !input.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        imageButtons.forEach { $0.isEnabled = !busy && !captureActive }
-        stopButton.isHidden = !busy
+        let hasRequest = hasRequest(for: selectedURL)
+        let isGenerating = selectedURL != nil && runningRequest?.file == selectedURL
+        sendButton.isEnabled = ready && !hasRequest && !captureActive && selectedURL != nil &&
+            !input.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        imageButtons.forEach { $0.isEnabled = !captureActive }
+        stopButton.isHidden = !hasRequest
+        stopButton.title = isGenerating ? "停止回答" : "取消等待"
+        stopButton.isEnabled = !isGenerating || runningRequest?.cancelling != true
         copyButton.isEnabled = !lastAnswer.isEmpty
         pinButton?.isEnabled = preview.image != nil
+        if hasRequest || (!ready && connectionError == nil) { spinner.startAnimation(nil) }
+        else { spinner.stopAnimation(nil) }
         for (id, question) in pinQuestions {
             let selected = id == activePin
-            let hasFile = selected ? selectedURL != nil : savedChats[id]?.file != nil
-            let message = selected ? status.stringValue : (savedChats[id]?.message ?? "")
-            question.setState(ready: ready && hasFile, busy: selected && busy, message: message,
-                              blocked: captureActive || (!selected && busy))
+            let file = selected ? selectedURL : savedChats[id]?.file
+            let message = ready ? (selected ? status.stringValue : (savedChats[id]?.message ?? "")) :
+                (connectionError ?? "正在连接 Codex…")
+            let stopping = file != nil && runningRequest?.file == file && runningRequest?.cancelling == true
+            question.setState(ready: ready && file != nil, busy: self.hasRequest(for: file),
+                              message: message, blocked: captureActive, stopping: stopping)
         }
     }
     func textDidChange(_ notification: Notification) { updateControls() }
@@ -438,15 +470,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         }
     }
     func loadImage(_ url: URL) {
-        guard !busy else { return }
+        guard !captureActive else { return }
         guard let image = NSImage(contentsOf: url) else {
-            fail("无法读取这张图片，请选择 PNG 或 JPG 截图。"); return
+            status.stringValue = "无法读取这张图片，请选择 PNG 或 JPG 截图。"
+            return
         }
         importImage(image, name: url.lastPathComponent)
     }
     func importImage(_ image: NSImage, name: String) {
-        guard !busy else { return }
-        leaveCurrentImage()
+        guard !captureActive else { return }
+        leaveCurrentImage(preservePending: true)
         prepareImage(image, name: name)
         if selectedURL != nil {
             input.string = "请解释这张截图的内容。"
@@ -471,13 +504,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         let copy = FileManager.default.temporaryDirectory.appendingPathComponent("screenask-\(UUID().uuidString).png")
         do { try data.write(to: copy, options: .atomic) } catch { fail("无法准备图片，请重新选择。"); return }
         selectedURL = copy
-        append("截图已准备好。输入问题后点击发送。", color: .secondaryLabelColor)
-        status.stringValue = ready ? "截图已准备好，尚未发送" : "正在连接 Codex…"
+        append(Self.imagePreparedMessage, color: .secondaryLabelColor)
+        status.stringValue = ready ? "截图已准备好，尚未发送" : (connectionError ?? "正在连接 Codex…")
         updateControls()
     }
     @objc func pasteImage() {
         guard let image = NSImage(pasteboard: .general) else {
-            fail("剪贴板里没有图片。按 ⌃⇧⌘4 框选截图，然后点击「粘贴截图」。"); return
+            status.stringValue = "剪贴板里没有图片。按 ⌃⇧⌘4 框选截图，然后点击「粘贴截图」。"
+            return
         }
         importImage(image, name: "剪贴板图片")
     }
@@ -492,27 +526,79 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     }
     func submitQuestion(_ text: String) {
         let question = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard ready, !busy, !captureActive, !question.isEmpty, let url = selectedURL else { return }
-        if pendingImage && lastAnswer.isEmpty { transcript.string = "" }
+        guard ready, !captureActive, !question.isEmpty, let file = selectedURL,
+              !hasRequest(for: file) else { return }
+        if transcript.string == Self.imagePreparedMessage { transcript.string = "" }
         append("你\n", bold: true)
         append(question + "\n\n")
         append("回答\n", bold: true)
-        currentID = UUID().uuidString
         lastAnswer = ""
-        busy = true
-        floatingQuestion?.beginQuestion(question)
-        spinner.startAnimation(nil)
-        status.stringValue = "已发送，正在等待回答…"
-        var request: [String: Any] = ["id": currentID, "action": "ask", "text": question, "session": url.lastPathComponent]
-        if pendingImage { request["imagePath"] = url.path }
-        command(request)
         input.string = ""
+        let queued = runningRequest != nil
+        status.stringValue = queued ? "等待上一条回答…" : "正在回答…"
+        floatingQuestion?.beginQuestion(question, queued: queued)
+        waitingRequests.append(QuestionRequest(file: file, text: question))
+        startNextRequest()
         updateControls()
     }
+    private func hasRequest(for file: URL?) -> Bool {
+        guard let file else { return false }
+        return runningRequest?.file == file || waitingRequests.contains(where: { $0.file == file })
+    }
+    private func startNextRequest() {
+        guard ready, !shuttingDown, !busy else { return }
+        while !waitingRequests.isEmpty {
+            let request = waitingRequests.removeFirst()
+            guard let chat = chat(for: request.file) else { continue }
+            runningRequest = request
+            updateChat(for: request.file) { $0.message = "正在回答…" }
+            questionPanel(for: request.file)?.setQueued(false)
+            var commandFields = ["id": request.id, "action": "ask", "text": request.text,
+                                 "session": request.file.lastPathComponent]
+            if chat.pendingImage { commandFields["imagePath"] = request.file.path }
+            command(commandFields)
+            return
+        }
+    }
+    private func receiveAnswer(_ delta: String, for request: QuestionRequest) {
+        updateChat(for: request.file, scroll: true) { chat in
+            chat.latestAnswer += delta
+            chat.transcript.append(transcriptText(delta))
+        }
+        questionPanel(for: request.file)?.appendAnswer(delta)
+    }
+    private func finishRequest(_ request: QuestionRequest, cancelled: Bool = false, error: String? = nil, reloadImage: Bool = false) {
+        let wasRunning = runningRequest?.id == request.id
+        if wasRunning { runningRequest = nil }
+        if chat(for: request.file) != nil {
+            let result = error ?? (cancelled ? (wasRunning ? "已停止回答" : "已取消等待") : "已完成，可以继续追问")
+            updateChat(for: request.file, scroll: true) { chat in
+                if reloadImage || (wasRunning && !cancelled) { chat.pendingImage = reloadImage }
+                if (cancelled || error != nil) && chat.mainDraft.isEmpty { chat.mainDraft = request.text }
+                chat.message = result
+                if cancelled || error != nil {
+                    chat.transcript.append(transcriptText("\n\(result)", color: error == nil ? .secondaryLabelColor : .systemRed))
+                }
+                chat.transcript.append(transcriptText("\n\n"))
+            }
+            if let error { questionPanel(for: request.file)?.showError(error) }
+            else { questionPanel(for: request.file)?.finish(cancelled: cancelled) }
+        } else if wasRunning {
+            discardFile(request.file)
+        }
+        if wasRunning { startNextRequest() }
+    }
     @objc func cancel() {
-        guard busy else { return }
-        command(["id": currentID, "action": "cancel"])
-        status.stringValue = "正在停止…"
+        if let selectedURL { cancelRequest(for: selectedURL) }
+    }
+    private func cancelRequest(for file: URL) {
+        if let index = waitingRequests.firstIndex(where: { $0.file == file }) {
+            finishRequest(waitingRequests.remove(at: index), cancelled: true)
+        } else if let request = runningRequest, request.file == file, !request.cancelling {
+            runningRequest?.cancelling = true
+            updateChat(for: file) { $0.message = "正在停止…" }
+            command(["id": request.id, "action": "cancel", "session": request.file.lastPathComponent])
+        }
         updateControls()
     }
     @objc func copyAnswer() {
@@ -521,39 +607,70 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         status.stringValue = "回答已复制"
     }
     @objc func resetChat() {
-        guard !busy else { return }
+        guard !captureActive else { return }
         leaveCurrentImage()
-        currentID = ""
-        selectedURL = nil
         preview.image = nil
         imageLabel.stringValue = "尚未选择截图"
         pendingImage = false
         lastAnswer = ""
         input.string = ""
         showWelcome()
-        status.stringValue = ready ? "已连接当前 Codex 账号" : "正在连接 Codex…"
+        status.stringValue = ready ? "已连接当前 Codex 账号" : (connectionError ?? "正在连接 Codex…")
         updateControls()
     }
     @objc func reconnect() {
         let old = backend
+        if busy || !waitingRequests.isEmpty {
+            failConnection("连接已重启，请重新发送。")
+        }
         command(["id": UUID().uuidString, "action": "shutdown"])
         try? backendInput?.close()
         backend = nil
         DispatchQueue.global().asyncAfter(deadline: .now() + 6) {
             if let process = old, process.isRunning { process.terminate() }
         }
-        busy = false
         pendingImage = selectedURL != nil
         for id in Array(savedChats.keys) { savedChats[id]?.pendingImage = true }
-        currentID = ""
         startBackend()
     }
     private func discardFile(_ url: URL?) {
         guard let url else { return }
-        if !shuttingDown, backend?.isRunning == true {
+        if ready, !shuttingDown, backend?.isRunning == true {
             command(["id": UUID().uuidString, "action": "forget", "session": url.lastPathComponent])
         }
         try? FileManager.default.removeItem(at: url)
+    }
+    private func currentChat(transcript: NSMutableAttributedString) -> PinChat {
+        PinChat(file: selectedURL, imageLabel: imageLabel.stringValue, mainDraft: input.string, transcript: transcript,
+                pendingImage: pendingImage, message: status.stringValue, latestAnswer: lastAnswer)
+    }
+    private func savedPin(for file: URL) -> UUID? {
+        savedChats.first(where: { $0.value.file == file })?.key
+    }
+    private func chat(for file: URL) -> PinChat? {
+        if selectedURL == file, let storage = transcript.textStorage { return currentChat(transcript: storage) }
+        return savedPin(for: file).flatMap { savedChats[$0] }
+    }
+    private func questionPanel(for file: URL) -> FloatingQuestionController? {
+        let pin = selectedURL == file ? activePin : savedPin(for: file)
+        return pin.flatMap { pinQuestions[$0] }
+    }
+    private func updateChat(for file: URL, scroll: Bool = false, _ update: (inout PinChat) -> Void) {
+        if selectedURL == file, let storage = transcript.textStorage {
+            var chat = currentChat(transcript: storage)
+            let atEnd = transcript.enclosingScrollView.map {
+                transcript.bounds.maxY - $0.documentVisibleRect.maxY < 24
+            } ?? true
+            update(&chat)
+            pendingImage = chat.pendingImage
+            status.stringValue = chat.message
+            lastAnswer = chat.latestAnswer
+            if input.string != chat.mainDraft { input.string = chat.mainDraft }
+            if scroll && atEnd { transcript.scrollToEndOfDocument(nil) }
+        } else if let id = savedPin(for: file), var chat = savedChats[id] {
+            update(&chat)
+            savedChats[id] = chat
+        }
     }
     private func hidePinQuestion(_ id: UUID) {
         guard let question = pinQuestions[id] else { return }
@@ -562,15 +679,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         question.hide()
         pinnedImages.setQuestionVisible(false, for: id)
     }
-    private func leaveCurrentImage() {
+    private func leaveCurrentImage(preservePending: Bool = false) {
+        if preservePending && activePin == nil && hasRequest(for: selectedURL) {
+            pinSelectedImage()
+        }
         if let id = activePin {
-            savedChats[id] = PinChat(file: selectedURL, imageLabel: imageLabel.stringValue,
-                                     mainDraft: input.string, transcript: NSAttributedString(attributedString: transcript.attributedString()),
-                                     pendingImage: pendingImage,
-                                     message: status.stringValue, latestAnswer: lastAnswer)
-            if floatingQuestion?.hasPersistentAnswer != true { hidePinQuestion(id) }
-        } else {
-            discardFile(selectedURL)
+            savedChats[id] = currentChat(transcript: NSMutableAttributedString(attributedString: transcript.attributedString()))
+            if !hasRequest(for: selectedURL) && floatingQuestion?.hasPersistentAnswer != true { hidePinQuestion(id) }
+        } else if let file = selectedURL {
+            selectedURL = nil
+            cancelRequest(for: file)
+            if runningRequest?.file != file { discardFile(file) }
         }
         activePin = nil
         selectedURL = nil
@@ -584,22 +703,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         } else {
             question = FloatingQuestionController(state: state)
             pinQuestions[id] = question
+            question.placementObstacles = { [weak self] in
+                guard let self else { return [] }
+                let answers = self.pinQuestions.compactMap { key, panel in
+                    key != id && panel.isVisible ? panel.panel.frame : nil
+                }
+                return self.pinnedImages.visibleFrames(excluding: id) + answers
+            }
+            question.onHighlight = { [weak self] in self?.pinnedImages.setHighlighted($0, for: id) }
             let select: () -> Bool = { [weak self] in
                 guard let self, !self.captureActive else { return false }
                 if self.activePin == id { return true }
-                guard !self.busy, self.pinnedImages.window(for: id) != nil else { return false }
+                guard self.pinnedImages.window(for: id) != nil else { return false }
                 self.selectPin(id, image: image)
                 return self.activePin == id
             }
             question.canInteract = select
             question.onSubmit = { [weak self] text in self?.submitQuestion(text) }
             question.onCancel = { [weak self] in
-                if self?.activePin == id { self?.cancel() }
+                guard let self, let file = self.activePin == id ? self.selectedURL : self.savedChats[id]?.file else { return }
+                self.cancelRequest(for: file)
             }
             question.onCapture = { [weak self] in self?.startCapture() }
             question.onPin = { [weak self] in if select() { self?.pinSelectedImage() } }
             question.onMainWindow = { [weak self] in if select() { self?.showMainWindow() } }
-            question.onReconnect = { [weak self] in if select() { self?.reconnect() } }
+            question.onReconnect = { [weak self] in if select(), self?.ready == false { self?.reconnect() } }
             question.onDismiss = { [weak self] in self?.hidePinQuestion(id) }
         }
         let panel = question.panel!
@@ -615,8 +743,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             showPinQuestion(id, image: image)
             return
         }
-        guard !busy else { NSSound.beep(); return }
-        leaveCurrentImage()
+        leaveCurrentImage(preservePending: true)
         activePin = id
         if let chat = savedChats.removeValue(forKey: id) {
             preview.image = image
@@ -645,18 +772,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             self.selectPin(id, image: selection.image)
         }
         captureController.onCancel = { [weak self] in self?.restoreAfterCapture() }
-        captureController.onError = { [weak self] message in
+        captureController.onError = { [weak self] failure in
             guard let self = self else { return }
             self.restoreAfterCapture()
             let alert = NSAlert()
             alert.messageText = "暂时无法截图"
-            alert.informativeText = message
-            alert.addButton(withTitle: "知道了")
+            alert.informativeText = failure.message
+            if failure.requiresPermissionSettings {
+                alert.informativeText += "\n\n需要退出应用时，可先复制回答和保存贴图。"
+                alert.addButton(withTitle: "打开录屏设置")
+                alert.addButton(withTitle: "稍后")
+            } else {
+                alert.addButton(withTitle: "知道了")
+            }
+            let dismiss: (NSApplication.ModalResponse) -> Void = { response in
+                guard failure.requiresPermissionSettings, response == .alertFirstButtonReturn,
+                      let url = URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_ScreenCapture") else { return }
+                NSWorkspace.shared.open(url)
+            }
             if self.window.isVisible {
-                alert.beginSheetModal(for: self.window)
+                alert.beginSheetModal(for: self.window, completionHandler: dismiss)
             } else {
                 NSApp.activate(ignoringOtherApps: true)
-                alert.runModal()
+                dismiss(alert.runModal())
             }
         }
         pinnedImages.onAsk = { [weak self] id, image, _, _ in self?.selectPin(id, image: image) }
@@ -669,8 +807,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             self.pinQuestions.removeValue(forKey: id)
             if id == self.activePin {
                 self.activePin = nil // Its current conversation is still available in the main window.
+                if let file = self.selectedURL, !self.shuttingDown { self.cancelRequest(for: file) }
+            } else if let file = self.savedChats.removeValue(forKey: id)?.file {
+                if !self.shuttingDown { self.cancelRequest(for: file) }
+                if self.runningRequest?.file != file || self.shuttingDown { self.discardFile(file) }
             }
-            if let chat = self.savedChats.removeValue(forKey: id) { self.discardFile(chat.file) }
         }
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.button?.image = NSImage(systemSymbolName: "viewfinder", accessibilityDescription: "ScreenAsk 截图与贴图")
@@ -688,7 +829,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         item.menu = menu
         statusItem = item
         captureHotKey.onPress = { [weak self] in
-            guard let self, !self.captureActive, !self.busy, !self.shuttingDown,
+            guard let self, !self.captureActive, !self.shuttingDown,
                   NSApp.modalWindow == nil, !NSApp.windows.contains(where: { $0.attachedSheet != nil }) else { return }
             let front = NSWorkspace.shared.frontmostApplication
             if front?.processIdentifier != ProcessInfo.processInfo.processIdentifier {
@@ -702,13 +843,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         let result = captureHotKey.register()
         let enabled = result == 0
         retryHotKeyItem.isHidden = enabled
-        statusItem?.menu?.items.first?.title = enabled ? "截图提问（F2）" : "截图提问"
+        statusItem?.menu?.items.first?.title = enabled ? "截图提问（F2）" : "截图提问（F2 暂不可用）"
         captureHint.stringValue = enabled
             ? "按 F2 框选，截图会自动置顶。在贴图右下角输入问题，按回车发送。"
             : "F2 暂不可用。可点击「截图」，或在释放 F2 后从菜单栏重新启用。"
     }
     @objc func startCapture() {
-        guard !busy, !captureActive else { NSSound.beep(); return }
+        guard !captureActive, !shuttingDown, NSApp.modalWindow == nil,
+              !NSApp.windows.contains(where: { $0.attachedSheet != nil }) else { return }
         restoreMainAfterCapture = window.isVisible
         restoreFloatingAfterCapture = floatingQuestion?.isVisible == true
         captureActive = true
@@ -745,11 +887,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         let size = NSSize(width: image.size.width * scale, height: image.size.height * scale)
         let rect = position?.rect.offsetBy(dx: 20, dy: -20) ?? NSRect(x: visible.midX - size.width / 2, y: visible.midY - size.height / 2, width: size.width, height: size.height)
         let id = pinnedImages.pin(image: image, rect: rect, visibleFrame: visible)
-        if activePin == nil && !busy {
+        if activePin == nil {
             // An imported image already has an active model session. Adopt it without resetting its history.
             activePin = id
             let state = FloatingQuestionState(latestAnswer: lastAnswer, showsAnswer: !lastAnswer.isEmpty)
             showPinQuestion(id, image: image, state: state)
+            if let request = runningRequest, request.file == selectedURL {
+                floatingQuestion?.beginQuestion(request.text)
+                floatingQuestion?.appendAnswer(lastAnswer)
+            } else if let request = waitingRequests.first(where: { $0.file == selectedURL }) {
+                floatingQuestion?.beginQuestion(request.text, queued: true)
+            }
             updateControls()
         }
     }
@@ -768,10 +916,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         shuttingDown = true
         captureHotKey.unregister()
         captureController.cancel()
+        let files = Set([selectedURL, runningRequest?.file].compactMap { $0 } +
+                        waitingRequests.map(\.file) + savedChats.values.compactMap(\.file))
         pinnedImages.closeAll()
         command(["id": UUID().uuidString, "action": "shutdown"])
         try? backendInput?.close()
-        discardFile(selectedURL)
+        for file in files { discardFile(file) }
     }
 }
 
