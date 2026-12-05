@@ -50,6 +50,8 @@ components:
 
 # Design System: ScreenAsk · 本机试用
 
+> 本页保留早期 0.4 试用界面的实现记录。当前界面与操作见 [README](README.md)。
+
 ## Overview
 
 当前 0.4 版供用户在 macOS 14+ 本机试用。主窗口使用 AppKit 标准控件，贴图和各自的问答框均使用无边框浮窗。

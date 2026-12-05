@@ -6,6 +6,14 @@ struct ScreenSelection {
     let image: NSImage
     let rect: NSRect
     let visibleFrame: NSRect
+    let pinOnly: Bool
+
+    init(image: NSImage, rect: NSRect, visibleFrame: NSRect, pinOnly: Bool = false) {
+        self.image = image
+        self.rect = rect
+        self.visibleFrame = visibleFrame
+        self.pinOnly = pinOnly
+    }
 }
 
 /// The UI can offer permission settings for permission failures without guessing
@@ -25,9 +33,9 @@ enum CaptureFailure: Error, LocalizedError, Equatable {
         case .unsupportedSystem:
             return "截图模式需要 macOS 14 或更新版本。仍可使用「选择截图」导入图片。"
         case .permissionDenied:
-            return "请在「系统设置 → 隐私与安全性 → 屏幕与系统音频录制」中开启 ScreenAsk，然后按 F2 重试。如果系统要求重启，请退出并重新打开 ScreenAsk。"
+            return "请在「系统设置 → 隐私与安全性 → 屏幕与系统音频录制」中开启 ScreenAsk，然后重试截图。如果系统要求重启，请退出并重新打开 ScreenAsk。"
         case .permissionNotEffective:
-            return "macOS 仍未允许 ScreenAsk 截图。请确认录屏权限已开启，退出并重新打开 ScreenAsk，然后按 F2 重试。"
+            return "macOS 仍未允许 ScreenAsk 截图。请确认录屏权限已开启，退出并重新打开 ScreenAsk，然后重试截图。"
         case .displayConfigurationChanged:
             return "显示器设置已改变，请重新进入截图模式。"
         case .timedOut:
@@ -97,25 +105,32 @@ private final class CaptureWindow: NSWindow {
 }
 
 private final class CaptureView: NSView {
-    let bitmap: CGImage
     let screenshot: NSImage
-    var onSelection: ((NSRect) -> Void)?
+    var onSelection: ((NSRect, Bool) -> Void)?
     var onCancel: (() -> Void)?
     private var origin: NSPoint?
     private var selection: NSRect?
-    private var message = "拖动框选截图 · 松开后直接提问 · Esc 取消"
+    private let initialMessage: String
+    private var message: String
+    private var spaceDown = false
+    private var shakeOffset: CGFloat = 0
+    private var shakeTimer: Timer?
+    private static let spaceKey: UInt16 = 49
 
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
     override var isOpaque: Bool { true }
 
-    init(bitmap: CGImage, size: NSSize) {
-        self.bitmap = bitmap
+    init(bitmap: CGImage, size: NSSize, instruction: String?) {
+        let initialMessage = (instruction ?? "拖动框选并提问") + " · 按住 Space 仅贴图 · Esc 取消"
+        self.initialMessage = initialMessage
+        message = initialMessage
         screenshot = NSImage(cgImage: bitmap, size: size)
         super.init(frame: NSRect(origin: .zero, size: size))
-        setAccessibilityLabel("截图模式：拖动框选区域，松开后打开提问框；Escape 取消")
+        setAccessibilityLabel(initialMessage)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    deinit { shakeTimer?.invalidate() }
 
     override func resetCursorRects() { addCursorRect(bounds, cursor: .crosshair) }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -128,26 +143,74 @@ private final class CaptureView: NSView {
             mask.appendRect(selected)
             mask.windingRule = .evenOdd
         }
-        NSColor.black.withAlphaComponent(0.35).setFill()
+        NSColor.black.withAlphaComponent(0.30).setFill()
         mask.fill()
         if let selected = selection, selected.width > 0, selected.height > 0 {
+            let outline = NSBezierPath(rect: selected)
+            NSColor.black.withAlphaComponent(0.35).setStroke()
+            outline.lineWidth = 2.5
+            outline.stroke()
             NSColor.white.setStroke()
-            let outline = NSBezierPath(rect: selected.insetBy(dx: 0.5, dy: 0.5))
             outline.lineWidth = 1.5
             outline.stroke()
+            drawDimensions(for: selected)
         }
+        drawHint()
+    }
+
+    private func drawDimensions(for selected: NSRect) {
+        let size = "\(Int(selected.width.rounded())) × \(Int(selected.height.rounded()))" as NSString
+        let font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
+        let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.white]
+        let textSize = size.size(withAttributes: attributes)
+        let width = ceil(textSize.width) + 12
+        let height = ceil(textSize.height) + 6
+        let x = min(max(bounds.minX + 6, selected.minX), bounds.maxX - width - 6)
+        let outsideY = selected.minY - height - 6
+        let y = outsideY >= bounds.minY + 3 ? outsideY : selected.minY + 6
+        NSColor.black.withAlphaComponent(0.75).setFill()
+        NSBezierPath(roundedRect: NSRect(x: x, y: y, width: width, height: height),
+                     xRadius: 4, yRadius: 4).fill()
+        size.draw(at: NSPoint(x: x + 6, y: y + 3), withAttributes: attributes)
+    }
+
+    private func drawHint() {
         let style = NSMutableParagraphStyle()
         style.alignment = .center
+        style.lineBreakMode = .byTruncatingTail
+        let text = (spaceDown && message == initialMessage ? "仅贴图 · 松开鼠标置顶 · Esc 取消" : message) as NSString
         let attributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 14, weight: .medium),
+            .font: NSFont.systemFont(ofSize: 13, weight: .medium),
             .foregroundColor: NSColor.white,
             .paragraphStyle: style
         ]
-        let textWidth = min(bounds.width - 32, max(320, (message as NSString).size(withAttributes: attributes).width + 32))
-        let hintRect = NSRect(x: (bounds.width - textWidth) / 2, y: 36, width: textWidth, height: 36)
+        let textWidth = min(max(0, bounds.width - 32), ceil(text.size(withAttributes: attributes).width) + 26)
+        let hintRect = NSRect(x: (bounds.width - textWidth) / 2 + shakeOffset, y: 28, width: textWidth, height: 32)
         NSColor.black.withAlphaComponent(0.8).setFill()
-        NSBezierPath(roundedRect: hintRect, xRadius: 8, yRadius: 8).fill()
-        (message as NSString).draw(in: hintRect.insetBy(dx: 12, dy: 8), withAttributes: attributes)
+        NSBezierPath(roundedRect: hintRect, xRadius: 16, yRadius: 16).fill()
+        text.draw(in: hintRect.insetBy(dx: 12, dy: 7), withAttributes: attributes)
+    }
+
+    private func shakeHint() {
+        shakeTimer?.invalidate()
+        shakeOffset = 0
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        let start = ProcessInfo.processInfo.systemUptime
+        let timer = Timer(timeInterval: 1 / 60, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            let progress = min((ProcessInfo.processInfo.systemUptime - start) / 0.18, 1)
+            self.shakeOffset = 5 * sin(progress * 4 * .pi) * (1 - progress)
+            self.setNeedsDisplay(NSRect(x: 0, y: 26, width: self.bounds.width, height: 36))
+            if progress == 1 { timer.invalidate() }
+        }
+        shakeTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func setSpaceDown(_ isDown: Bool) {
+        guard spaceDown != isDown else { return }
+        spaceDown = isDown
+        setNeedsDisplay(NSRect(x: 0, y: 26, width: bounds.width, height: 36))
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -155,7 +218,8 @@ private final class CaptureView: NSView {
         window?.makeFirstResponder(self)
         origin = convert(event.locationInWindow, from: nil)
         selection = nil
-        message = "拖动框选截图 · 松开后直接提问 · Esc 取消"
+        setSpaceDown(CGEventSource.keyState(.combinedSessionState, key: Self.spaceKey))
+        message = initialMessage
         needsDisplay = true
     }
     override func mouseDragged(with event: NSEvent) {
@@ -169,16 +233,23 @@ private final class CaptureView: NSView {
         let selected = CaptureGeometry.selection(from: start, to: convert(event.locationInWindow, from: nil), within: bounds)
         guard selected.width >= 8, selected.height >= 8 else {
             selection = nil
-            message = "选区太小，请重新拖动框选 · Esc 取消"
+            message = "选区过小，请重新拖动 · Esc 取消"
+            shakeHint()
             needsDisplay = true
             return
         }
         selection = selected
-        onSelection?(selected)
+        let pinOnly = spaceDown || CGEventSource.keyState(.combinedSessionState, key: Self.spaceKey)
+        onSelection?(selected, pinOnly)
     }
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 53 { onCancel?() }
+        else if event.keyCode == Self.spaceKey { setSpaceDown(true) }
         else { super.keyDown(with: event) }
+    }
+    override func keyUp(with event: NSEvent) {
+        if event.keyCode == Self.spaceKey { setSpaceDown(false) }
+        else { super.keyUp(with: event) }
     }
 }
 
@@ -195,7 +266,7 @@ final class CaptureController {
     private var keyMonitor: Any?
     private var screenObserver: NSObjectProtocol?
 
-    func start() {
+    func start(instruction: String? = nil) {
         guard generation == nil else { return }
         guard #available(macOS 14.0, *) else {
             onError?(.unsupportedSystem)
@@ -251,7 +322,7 @@ final class CaptureController {
                 guard !snapshots.isEmpty else { self.fail(.noDisplay); return }
                 self.timeout?.cancel()
                 self.timeout = nil
-                self.showOverlays(snapshots)
+                self.showOverlays(snapshots, instruction: instruction)
             } catch {
                 guard let self = self, self.generation == token, !Task.isCancelled else { return }
                 self.fail(CaptureFailure(captureError: error))
@@ -259,7 +330,7 @@ final class CaptureController {
         }
     }
 
-    private func showOverlays(_ snapshots: [(NSScreen, CGImage)]) {
+    private func showOverlays(_ snapshots: [(NSScreen, CGImage)], instruction: String?) {
         let pointer = NSEvent.mouseLocation
         var active: NSWindow?
         for (screen, image) in snapshots {
@@ -272,8 +343,8 @@ final class CaptureController {
             window.hasShadow = false
             window.isReleasedWhenClosed = false
             window.acceptsMouseMovedEvents = true
-            let view = CaptureView(bitmap: image, size: screen.frame.size)
-            view.onSelection = { [weak self, weak view] localRect in
+            let view = CaptureView(bitmap: image, size: screen.frame.size, instruction: instruction)
+            view.onSelection = { [weak self, weak view] localRect, pinOnly in
                 guard let self = self, let view = view, self.generation != nil else { return }
                 let pixelRect = CaptureGeometry.pixelRect(localRect, logicalSize: view.bounds.size,
                                                           imageWidth: image.width, imageHeight: image.height)
@@ -283,7 +354,7 @@ final class CaptureController {
                 }
                 let result = ScreenSelection(image: NSImage(cgImage: cropped, size: localRect.size),
                                              rect: CaptureGeometry.globalRect(localRect, screenFrame: screen.frame),
-                                             visibleFrame: screen.visibleFrame)
+                                             visibleFrame: screen.visibleFrame, pinOnly: pinOnly)
                 self.closeOverlays()
                 DispatchQueue.main.async { [weak self] in self?.onComplete?(result) }
             }

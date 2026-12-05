@@ -34,7 +34,10 @@ final class PreviewView: NSImageView {
 final class Composer: NSTextView {
     var submit: (() -> Void)?
     override func keyDown(with event: NSEvent) {
-        if event.modifierFlags.contains(.command), event.keyCode == 36 { submit?(); return }
+        if !hasMarkedText(), event.modifierFlags.contains(.command), (event.keyCode == 36 || event.keyCode == 76) {
+            submit?()
+            return
+        }
         super.keyDown(with: event)
     }
 }
@@ -42,6 +45,7 @@ final class Composer: NSTextView {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextViewDelegate {
     var window: NSWindow!
+    var workbench: WorkbenchView?
     let preview = PreviewView(frame: .zero)
     let imageLabel = NSTextField(wrappingLabelWithString: "尚未选择截图")
     let status = NSTextField(labelWithString: "正在连接 Codex…")
@@ -49,7 +53,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     let input = Composer()
     let sendButton = NSButton(title: "发送", target: nil, action: nil)
     let stopButton = NSButton(title: "停止", target: nil, action: nil)
-    let copyButton = NSButton(title: "复制回答", target: nil, action: nil)
     let retryButton = NSButton(title: "重新连接", target: nil, action: nil)
     let spinner = NSProgressIndicator()
     var imageButtons: [NSButton] = []
@@ -60,26 +63,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     var selectedURL: URL?
     var pendingImage = false
     var lastAnswer = ""
-    private struct QuestionRequest {
+    private var completedTurns: [FloatingQuestionState] = []
+    private struct ModelRequest {
+        enum Content {
+            case question(String, translationContext: String?)
+            case translation(UUID, TranslationLanguage)
+        }
         let id = UUID().uuidString
         let file: URL
-        let text: String
+        let content: Content
         var cancelling = false
+        var receivedAnswer = false
+
+        var question: String? {
+            if case .question(let text, _) = content { return text }
+            return nil
+        }
     }
     // The backend handles one request at a time. Selection and capture never own that request.
-    private var runningRequest: QuestionRequest?
-    private var waitingRequests: [QuestionRequest] = []
+    private var runningRequest: ModelRequest?
+    private var waitingRequests: [ModelRequest] = []
     var busy: Bool { runningRequest != nil }
     var currentID: String { runningRequest?.id ?? "" }
     var shuttingDown = false
     private var connectionError: String?
     let captureController = CaptureController()
     let captureHotKey = CaptureHotKey()
-    let captureHint = NSTextField(wrappingLabelWithString: "")
-    let retryHotKeyItem = NSMenuItem(title: "重新启用 F2", action: nil, keyEquivalent: "")
+    let togglePinsHotKey = CaptureHotKey(.togglePins)
+    let undoPinHotKey = CaptureHotKey(.undoClose)
+    private let pinUndo = PinUndoToast()
+    private let statusPopover = NSPopover()
+    private let statusPins = StatusPinsPopover()
+    private(set) var captureHotKeyAvailable = false
+    private var pinsHidden = false
+    private enum PinPanel { case question, translation }
+    private var pinPanels: [UUID: PinPanel] = [:]
+    private var hiddenPanels: [UUID: PinPanel] = [:]
     var applicationBeforeHotKey: NSRunningApplication?
     let pinnedImages = PinnedImageController()
     var pinQuestions: [UUID: FloatingQuestionController] = [:]
+    private var pinTranslations: [UUID: FloatingTranslationController] = [:]
+    private var translationFollowUps: Set<UUID> = []
     var floatingQuestion: FloatingQuestionController? { activePin.flatMap { pinQuestions[$0] } }
     // The main window edits one conversation. Each pin keeps its own floating panel.
     struct PinChat {
@@ -90,32 +114,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         var pendingImage: Bool
         var message: String
         var latestAnswer: String
+        var completedTurns: [FloatingQuestionState]
     }
     var activePin: UUID?
     var savedChats: [UUID: PinChat] = [:]
     var statusItem: NSStatusItem?
     var captureActive = false
+    private var captureTranslation: TranslationLanguage?
     var restoreMainAfterCapture = false
     var restoreFloatingAfterCapture = false
-    var pinButton: NSButton!
     private static let imagePreparedMessage = "截图已准备好。输入问题后点击发送。"
+    private static let answerCopy = NSAttributedString.Key("ScreenAskAnswerCopy")
+    private static let translationConsentKey = "ScreenAsk.HasConfirmedScreenshotTranslation"
+    private static let translationLanguageKey = "ScreenAsk.DefaultTranslationLanguage"
+    private var translationLanguage: TranslationLanguage {
+        UserDefaults.standard.string(forKey: Self.translationLanguageKey)
+            .flatMap(TranslationLanguage.init(rawValue:)) ?? .simplifiedChinese
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         buildMenu()
         buildWindow()
         configureCapture()
         startBackend()
-    }
-    func label(_ text: String, size: CGFloat = 13, color: NSColor = .labelColor) -> NSTextField {
-        let l = NSTextField(wrappingLabelWithString: text)
-        l.font = .systemFont(ofSize: size)
-        l.textColor = color
-        return l
-    }
-    func button(_ title: String, _ action: Selector) -> NSButton {
-        let b = NSButton(title: title, target: self, action: action)
-        b.bezelStyle = .rounded
-        return b
     }
     func buildMenu() {
         let main = NSMenu()
@@ -129,8 +150,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         let captureItem = captureSubmenu.addItem(withTitle: "截图提问", action: #selector(startCapture), keyEquivalent: "2")
         captureItem.keyEquivalentModifierMask = [.command, .shift]
         captureItem.target = self
+        let translateItem = captureSubmenu.addItem(withTitle: "截图翻译", action: #selector(startTranslationCapture), keyEquivalent: "")
+        translateItem.target = self
         let pinItem = captureSubmenu.addItem(withTitle: "贴图置顶", action: #selector(pinSelectedImage), keyEquivalent: "")
         pinItem.target = self
+        let reset = captureSubmenu.addItem(withTitle: "新建问答", action: #selector(resetChat), keyEquivalent: "")
+        reset.target = self
+        let open = captureSubmenu.addItem(withTitle: "打开主窗口", action: #selector(showMainWindow), keyEquivalent: "0")
+        open.target = self
+        let toggle = captureSubmenu.addItem(withTitle: "隐藏或显示全部贴图", action: #selector(toggleAllPins), keyEquivalent: "h")
+        toggle.keyEquivalentModifierMask = [.command, .option]
+        toggle.target = self
         captureMenu.submenu = captureSubmenu
         main.addItem(captureMenu)
         let edit = NSMenuItem()
@@ -140,176 +170,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         editMenu.addItem(withTitle: "复制", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
         editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenu.addItem(.separator())
+        let copy = editMenu.addItem(withTitle: "复制最新回答", action: #selector(copyAnswer), keyEquivalent: "")
+        copy.target = self
         edit.submenu = editMenu
         main.addItem(edit)
         NSApp.mainMenu = main
     }
-    func buildWindow() {
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 980, height: 720), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-        window.title = "ScreenAsk · 本机试用"
-        window.isRestorable = false
-        window.minSize = NSSize(width: 800, height: 610)
-        window.center()
-        window.delegate = self
-        let content = window.contentView!
-        let root = NSStackView()
-        root.orientation = .vertical
-        root.distribution = .fill
-        root.alignment = .leading
-        root.spacing = 16
-        root.translatesAutoresizingMaskIntoConstraints = false
-        content.addSubview(root)
-        NSLayoutConstraint.activate([root.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 22), root.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -22), root.topAnchor.constraint(equalTo: content.topAnchor, constant: 20), root.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -18)])
-        let capture = button("截图", #selector(startCapture))
-        let choose = button("选择截图…", #selector(chooseImage))
-        let paste = button("粘贴截图", #selector(pasteImage))
-        let example = button("使用示例图", #selector(useExample))
-        let reset = button("新建问答", #selector(resetChat))
-        pinButton = button("贴图置顶", #selector(pinSelectedImage))
-        imageButtons = [capture, choose, paste, example, reset]
-        let toolbar = NSStackView(views: [capture, choose, paste, pinButton, example, reset, NSView()])
-        toolbar.orientation = .horizontal
-        toolbar.spacing = 8
-        root.addArrangedSubview(toolbar)
-        toolbar.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true
-
-        let body = NSStackView()
-        body.orientation = .horizontal
-        body.distribution = .fill
-        body.alignment = .top
-        body.spacing = 20
-        body.setContentHuggingPriority(.defaultLow, for: .vertical)
-        root.addArrangedSubview(body)
-        body.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true
-        let sidebar = NSStackView()
-        sidebar.orientation = .vertical
-        sidebar.distribution = .fill
-        sidebar.alignment = .leading
-        sidebar.spacing = 12
-        sidebar.widthAnchor.constraint(equalToConstant: 250).isActive = true
-        let imageTitle = label("本次截图", size: 15)
-        imageTitle.font = .systemFont(ofSize: 15, weight: .semibold)
-        sidebar.addArrangedSubview(imageTitle)
-        sidebar.addArrangedSubview(preview)
-        preview.translatesAutoresizingMaskIntoConstraints = false
-        preview.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        preview.setContentHuggingPriority(.defaultLow, for: .vertical)
-        preview.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        preview.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
-        preview.widthAnchor.constraint(equalTo: sidebar.widthAnchor).isActive = true
-        preview.heightAnchor.constraint(equalToConstant: 238).isActive = true
-        preview.onDrop = { [weak self] url in self?.loadImage(url) }
-        imageLabel.font = .systemFont(ofSize: 12)
-        imageLabel.textColor = .secondaryLabelColor
-        sidebar.addArrangedSubview(imageLabel)
-        imageLabel.widthAnchor.constraint(equalTo: sidebar.widthAnchor).isActive = true
-        captureHint.font = .systemFont(ofSize: 13)
-        captureHint.textColor = .secondaryLabelColor
-        sidebar.addArrangedSubview(captureHint)
-        captureHint.widthAnchor.constraint(equalTo: sidebar.widthAnchor).isActive = true
-        let privacy = label("点击发送后，所选图片会提交给当前 Codex 账号的模型。试用版不保存聊天历史。", size: 12, color: .secondaryLabelColor)
-        sidebar.addArrangedSubview(privacy)
-        privacy.widthAnchor.constraint(equalTo: sidebar.widthAnchor).isActive = true
-        body.addArrangedSubview(sidebar)
-
-        let conversation = NSStackView()
-        conversation.orientation = .vertical
-        conversation.distribution = .fill
-        conversation.alignment = .leading
-        conversation.spacing = 10
-        let conversationTitle = label("问答", size: 15)
-        conversationTitle.font = .systemFont(ofSize: 15, weight: .semibold)
-        conversation.addArrangedSubview(conversationTitle)
-        let scroll = NSScrollView()
-        scroll.borderType = .bezelBorder
-        scroll.hasVerticalScroller = true
-        scroll.autohidesScrollers = true
-        transcript.isEditable = false
-        transcript.isSelectable = true
-        transcript.isRichText = true
-        transcript.font = .systemFont(ofSize: 15)
-        transcript.textColor = .labelColor
-        transcript.backgroundColor = .textBackgroundColor
-        transcript.textContainerInset = NSSize(width: 16, height: 16)
-        transcript.isVerticallyResizable = true
-        transcript.isHorizontallyResizable = false
-        transcript.autoresizingMask = [.width]
-        transcript.textContainer?.widthTracksTextView = true
-        transcript.setAccessibilityLabel("问答记录")
-        scroll.documentView = transcript
-        conversation.addArrangedSubview(scroll)
-        scroll.widthAnchor.constraint(equalTo: conversation.widthAnchor).isActive = true
-        let copyRow = NSStackView()
-        copyRow.orientation = .horizontal
-        copyRow.spacing = 8
-        copyButton.target = self
-        copyButton.action = #selector(copyAnswer)
-        copyButton.bezelStyle = .rounded
-        copyButton.isEnabled = false
-        copyRow.addArrangedSubview(copyButton)
-        copyRow.addArrangedSubview(label("可继续追问，无需重新截图", size: 12, color: .secondaryLabelColor))
-        conversation.addArrangedSubview(copyRow)
-        body.addArrangedSubview(conversation)
-        conversation.widthAnchor.constraint(equalTo: body.widthAnchor, constant: -270).isActive = true
-        conversation.heightAnchor.constraint(equalTo: body.heightAnchor).isActive = true
-
-        let inputTitle = label("你的问题", size: 14)
-        inputTitle.font = .systemFont(ofSize: 14, weight: .medium)
-        root.addArrangedSubview(inputTitle)
-        let composerScroll = NSScrollView()
-        composerScroll.borderType = .bezelBorder
-        composerScroll.hasVerticalScroller = true
-        input.font = .systemFont(ofSize: 15)
-        input.textContainerInset = NSSize(width: 10, height: 10)
-        input.isRichText = false
-        input.allowsUndo = true
-        input.isVerticallyResizable = true
-        input.isHorizontallyResizable = false
-        input.autoresizingMask = [.width]
-        input.textContainer?.widthTracksTextView = true
-        input.delegate = self
-        input.setAccessibilityLabel("输入你的问题")
-        input.submit = { [weak self] in self?.ask() }
-        composerScroll.documentView = input
-        root.addArrangedSubview(composerScroll)
-        composerScroll.heightAnchor.constraint(equalToConstant: 76).isActive = true
-        composerScroll.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true
-        let footer = NSStackView()
-        footer.orientation = .horizontal
-        footer.spacing = 8
-        spinner.style = .spinning
-        spinner.controlSize = .small
-        spinner.isDisplayedWhenStopped = false
-        spinner.startAnimation(nil)
-        footer.addArrangedSubview(spinner)
-        status.font = .systemFont(ofSize: 12)
-        status.textColor = .secondaryLabelColor
-        status.lineBreakMode = .byTruncatingTail
-        footer.addArrangedSubview(status)
-        footer.addArrangedSubview(NSView())
-        retryButton.target = self
-        retryButton.action = #selector(reconnect)
-        retryButton.bezelStyle = .rounded
-        retryButton.isHidden = true
-        footer.addArrangedSubview(retryButton)
-        stopButton.target = self
-        stopButton.action = #selector(cancel)
-        stopButton.bezelStyle = .rounded
-        stopButton.isHidden = true
-        footer.addArrangedSubview(stopButton)
-        footer.addArrangedSubview(label("⌘↵ 发送", size: 12, color: .secondaryLabelColor))
-        sendButton.target = self
-        sendButton.action = #selector(ask)
-        sendButton.bezelStyle = .rounded
-        sendButton.controlSize = .large
-        footer.addArrangedSubview(sendButton)
-        root.addArrangedSubview(footer)
-        footer.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true
-        showWelcome()
-        updateControls()
-    }
+    func buildWindow() { buildWorkbench() }
     func showWelcome() {
-        transcript.string = "按 F2 框选，松开后截图会自动置顶。\n\n在贴图右下角输入问题，可以翻译、提取文字或拟一段回复。\n\n想先看看效果？点击「使用示例图」。"
+        transcript.string = "按 F2 框选屏幕，或从左侧导入图片。\n\n在贴图旁直接提问。打开主窗口后，可以查看同一张图的完整对话。"
     }
     func append(_ text: String, bold: Bool = false, color: NSColor = .labelColor) {
         let atEnd = transcript.enclosingScrollView.map {
@@ -320,8 +190,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     }
     private func transcriptText(_ text: String, bold: Bool = false, color: NSColor = .labelColor) -> NSAttributedString {
         let style = NSMutableParagraphStyle()
-        style.lineSpacing = 5
-        return NSAttributedString(string: text, attributes: [.font: NSFont.systemFont(ofSize: 15, weight: bold ? .semibold : .regular), .foregroundColor: color, .paragraphStyle: style])
+        style.lineSpacing = 5.5
+        style.paragraphSpacing = 5
+        return NSAttributedString(string: text, attributes: [.font: NSFont.systemFont(ofSize: 14.5, weight: bold ? .semibold : .regular), .foregroundColor: color, .paragraphStyle: style])
+    }
+    func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
+        guard textView === transcript, let storage = transcript.textStorage, charIndex < storage.length,
+              let answer = storage.attribute(Self.answerCopy, at: charIndex, effectiveRange: nil) as? String else { return false }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(answer, forType: .string)
+        status.stringValue = "回答已复制"
+        return true
     }
     func startBackend() {
         ready = false
@@ -384,6 +263,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 connectionError = nil
                 status.stringValue = selectedURL == nil ? "已连接当前 Codex 账号" : "截图已准备好，可以提问"
                 retryButton.isHidden = true
+                startNextRequest()
             case "delta":
                 guard let request = runningRequest, object["id"] as? String == currentID,
                       !request.cancelling, let delta = object["text"] as? String else { continue }
@@ -391,11 +271,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             case "done":
                 guard let request = runningRequest, object["id"] as? String == currentID else { continue }
                 let cancelled = object["cancelled"] as? Bool == true
-                if !request.cancelling, let text = object["text"] as? String,
-                   let chat = chat(for: request.file), chat.latestAnswer.isEmpty {
+                let finalText = object["text"] as? String
+                if request.question != nil, !request.cancelling, !cancelled, !request.receivedAnswer, let text = finalText {
                     receiveAnswer(text, for: request)
                 }
-                finishRequest(request, cancelled: cancelled || request.cancelling, reloadImage: cancelled)
+                finishRequest(request, cancelled: cancelled || request.cancelling, reloadImage: cancelled, finalText: finalText)
             case "error":
                 let message = object["message"] as? String ?? "请求失败，请重试。"
                 if let id = object["id"] as? String {
@@ -436,17 +316,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         updateControls()
     }
     func updateControls() {
-        let hasRequest = hasRequest(for: selectedURL)
-        let isGenerating = selectedURL != nil && runningRequest?.file == selectedURL
-        sendButton.isEnabled = ready && !hasRequest && !captureActive && selectedURL != nil &&
+        let request = request(for: selectedURL)
+        let isGenerating = request != nil && request?.id == runningRequest?.id
+        sendButton.isEnabled = ready && request == nil && !captureActive && selectedURL != nil &&
             !input.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         imageButtons.forEach { $0.isEnabled = !captureActive }
-        stopButton.isHidden = !hasRequest
-        stopButton.title = isGenerating ? "停止回答" : "取消等待"
+        stopButton.isHidden = request == nil
+        stopButton.title = isGenerating ? (request?.question != nil ? "停止回答" : "停止翻译") : "取消等待"
         stopButton.isEnabled = !isGenerating || runningRequest?.cancelling != true
-        copyButton.isEnabled = !lastAnswer.isEmpty
-        pinButton?.isEnabled = preview.image != nil
-        if hasRequest || (!ready && connectionError == nil) { spinner.startAnimation(nil) }
+        if request != nil || (!ready && connectionError == nil) { spinner.startAnimation(nil) }
         else { spinner.stopAnimation(nil) }
         for (id, question) in pinQuestions {
             let selected = id == activePin
@@ -454,9 +332,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             let message = ready ? (selected ? status.stringValue : (savedChats[id]?.message ?? "")) :
                 (connectionError ?? "正在连接 Codex…")
             let stopping = file != nil && runningRequest?.file == file && runningRequest?.cancelling == true
-            question.setState(ready: ready && file != nil, busy: self.hasRequest(for: file),
-                              message: message, blocked: captureActive, stopping: stopping)
+            let request = self.request(for: file)
+            question.setState(ready: ready && file != nil, busy: request?.question != nil,
+                              message: message, blocked: captureActive || (request != nil && request?.question == nil), stopping: stopping)
         }
+        for translation in pinTranslations.values { translation.setConnectionError(connectionError) }
+        updatePinLists()
     }
     func textDidChange(_ notification: Notification) { updateControls() }
     @objc func chooseImage() {
@@ -493,6 +374,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         selectedURL = nil
         pendingImage = true
         lastAnswer = ""
+        completedTurns.removeAll()
         input.string = ""
         transcript.string = ""
         guard let tiff = image.tiffRepresentation, let bitmap = NSBitmapImageRep(data: tiff),
@@ -510,7 +392,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     }
     @objc func pasteImage() {
         guard let image = NSImage(pasteboard: .general) else {
-            status.stringValue = "剪贴板里没有图片。按 ⌃⇧⌘4 框选截图，然后点击「粘贴截图」。"
+            status.stringValue = "剪贴板里没有图片。按 ⌃⇧⌘4 截图后，可在此按 ⌘V 粘贴。"
             return
         }
         importImage(image, name: "剪贴板图片")
@@ -531,51 +413,92 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         if transcript.string == Self.imagePreparedMessage { transcript.string = "" }
         append("你\n", bold: true)
         append(question + "\n\n")
-        append("回答\n", bold: true)
+        append("ScreenAsk\n", bold: true)
         lastAnswer = ""
         input.string = ""
         let queued = runningRequest != nil
         status.stringValue = queued ? "等待上一条回答…" : "正在回答…"
         floatingQuestion?.beginQuestion(question, queued: queued)
-        waitingRequests.append(QuestionRequest(file: file, text: question))
+        let context = activePin.flatMap { translationFollowUps.contains($0) ? pinTranslations[$0]?.translatedText : nil }
+        waitingRequests.append(ModelRequest(file: file, content: .question(question, translationContext: context)))
         startNextRequest()
         updateControls()
     }
     private func hasRequest(for file: URL?) -> Bool {
-        guard let file else { return false }
-        return runningRequest?.file == file || waitingRequests.contains(where: { $0.file == file })
+        request(for: file) != nil
+    }
+    private func request(for file: URL?) -> ModelRequest? {
+        guard let file else { return nil }
+        if runningRequest?.file == file { return runningRequest }
+        return waitingRequests.first { $0.file == file }
     }
     private func startNextRequest() {
         guard ready, !shuttingDown, !busy else { return }
-        while !waitingRequests.isEmpty {
-            let request = waitingRequests.removeFirst()
+        while let index = waitingRequests.firstIndex(where: { request in
+            guard let id = pinID(for: request.file) else { return true }
+            return !pinUndo.contains(id)
+        }) {
+            let request = waitingRequests.remove(at: index)
             guard let chat = chat(for: request.file) else { continue }
             runningRequest = request
-            updateChat(for: request.file) { $0.message = "正在回答…" }
-            questionPanel(for: request.file)?.setQueued(false)
-            var commandFields = ["id": request.id, "action": "ask", "text": request.text,
-                                 "session": request.file.lastPathComponent]
-            if chat.pendingImage { commandFields["imagePath"] = request.file.path }
-            command(commandFields)
+            switch request.content {
+            case .question(let question, let translationContext):
+                updateChat(for: request.file) { $0.message = "正在回答…" }
+                questionPanel(for: request.file)?.setQueued(false)
+                var fields = ["id": request.id, "action": "ask", "text": question,
+                              "session": request.file.lastPathComponent]
+                if chat.pendingImage { fields["imagePath"] = request.file.path }
+                if let translationContext, !translationContext.isEmpty { fields["translationContext"] = translationContext }
+                command(fields)
+            case .translation(let id, let language):
+                pinTranslations[id]?.setQueued(false)
+                command(["id": request.id, "action": "translate", "imagePath": request.file.path,
+                         "language": language.rawValue])
+            }
             return
         }
     }
-    private func receiveAnswer(_ delta: String, for request: QuestionRequest) {
+    private func receiveAnswer(_ delta: String, for request: ModelRequest) {
+        guard !delta.isEmpty else { return }
+        if case .translation(let id, _) = request.content {
+            pinTranslations[id]?.append(delta)
+            return
+        }
+        runningRequest?.receivedAnswer = true
         updateChat(for: request.file, scroll: true) { chat in
             chat.latestAnswer += delta
             chat.transcript.append(transcriptText(delta))
         }
         questionPanel(for: request.file)?.appendAnswer(delta)
     }
-    private func finishRequest(_ request: QuestionRequest, cancelled: Bool = false, error: String? = nil, reloadImage: Bool = false) {
+    private func finishRequest(_ request: ModelRequest, cancelled: Bool = false, error: String? = nil,
+                               reloadImage: Bool = false, finalText: String? = nil) {
         let wasRunning = runningRequest?.id == request.id
         if wasRunning { runningRequest = nil }
-        if chat(for: request.file) != nil {
+        if case .translation(let id, _) = request.content {
+            pinTranslations[id]?.finish(cancelled: cancelled, error: error, finalText: finalText)
+            if wasRunning && chat(for: request.file) == nil { discardFile(request.file) }
+        } else if let question = request.question, chat(for: request.file) != nil {
             let result = error ?? (cancelled ? (wasRunning ? "已停止回答" : "已取消等待") : "已完成，可以继续追问")
             updateChat(for: request.file, scroll: true) { chat in
                 if reloadImage || (wasRunning && !cancelled) { chat.pendingImage = reloadImage }
-                if (cancelled || error != nil) && chat.mainDraft.isEmpty { chat.mainDraft = request.text }
+                if (cancelled || error != nil) && chat.mainDraft.isEmpty { chat.mainDraft = question }
                 chat.message = result
+                let length = chat.latestAnswer.utf16.count
+                if length > 0, length <= chat.transcript.length {
+                    chat.completedTurns.append(FloatingQuestionState(latestQuestion: question,
+                                                                    latestAnswer: chat.latestAnswer, showsAnswer: true))
+                    chat.transcript.replaceCharacters(in: NSRange(location: chat.transcript.length - length, length: length),
+                                                      with: renderAnswerMarkdown(chat.latestAnswer, bodySize: 14.5))
+                    let copyStyle = NSMutableParagraphStyle()
+                    copyStyle.alignment = .right
+                    let copy = NSAttributedString(string: "复制回答", attributes: [
+                        .font: NSFont.systemFont(ofSize: 11.5, weight: .medium),
+                        .link: "screenask:copy-answer", Self.answerCopy: chat.latestAnswer, .paragraphStyle: copyStyle
+                    ])
+                    chat.transcript.append(transcriptText("\n"))
+                    chat.transcript.append(copy)
+                }
                 if cancelled || error != nil {
                     chat.transcript.append(transcriptText("\n\(result)", color: error == nil ? .secondaryLabelColor : .systemRed))
                 }
@@ -596,12 +519,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             finishRequest(waitingRequests.remove(at: index), cancelled: true)
         } else if let request = runningRequest, request.file == file, !request.cancelling {
             runningRequest?.cancelling = true
-            updateChat(for: file) { $0.message = "正在停止…" }
-            command(["id": request.id, "action": "cancel", "session": request.file.lastPathComponent])
+            switch request.content {
+            case .question:
+                updateChat(for: file) { $0.message = "正在停止…" }
+                command(["id": request.id, "action": "cancel", "session": request.file.lastPathComponent])
+            case .translation(let id, _):
+                pinTranslations[id]?.setStopping()
+                command(["id": request.id, "action": "cancel"])
+            }
         }
         updateControls()
     }
     @objc func copyAnswer() {
+        guard !lastAnswer.isEmpty else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(lastAnswer, forType: .string)
         status.stringValue = "回答已复制"
@@ -613,6 +543,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         imageLabel.stringValue = "尚未选择截图"
         pendingImage = false
         lastAnswer = ""
+        completedTurns.removeAll()
         input.string = ""
         showWelcome()
         status.stringValue = ready ? "已连接当前 Codex 账号" : (connectionError ?? "正在连接 Codex…")
@@ -642,18 +573,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     }
     private func currentChat(transcript: NSMutableAttributedString) -> PinChat {
         PinChat(file: selectedURL, imageLabel: imageLabel.stringValue, mainDraft: input.string, transcript: transcript,
-                pendingImage: pendingImage, message: status.stringValue, latestAnswer: lastAnswer)
+                pendingImage: pendingImage, message: status.stringValue, latestAnswer: lastAnswer, completedTurns: completedTurns)
     }
     private func savedPin(for file: URL) -> UUID? {
         savedChats.first(where: { $0.value.file == file })?.key
+    }
+    private func pinID(for file: URL) -> UUID? {
+        selectedURL == file ? activePin : savedPin(for: file)
     }
     private func chat(for file: URL) -> PinChat? {
         if selectedURL == file, let storage = transcript.textStorage { return currentChat(transcript: storage) }
         return savedPin(for: file).flatMap { savedChats[$0] }
     }
     private func questionPanel(for file: URL) -> FloatingQuestionController? {
-        let pin = selectedURL == file ? activePin : savedPin(for: file)
-        return pin.flatMap { pinQuestions[$0] }
+        pinID(for: file).flatMap { pinQuestions[$0] }
     }
     private func updateChat(for file: URL, scroll: Bool = false, _ update: (inout PinChat) -> Void) {
         if selectedURL == file, let storage = transcript.textStorage {
@@ -665,6 +598,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             pendingImage = chat.pendingImage
             status.stringValue = chat.message
             lastAnswer = chat.latestAnswer
+            completedTurns = chat.completedTurns
             if input.string != chat.mainDraft { input.string = chat.mainDraft }
             if scroll && atEnd { transcript.scrollToEndOfDocument(nil) }
         } else if let id = savedPin(for: file), var chat = savedChats[id] {
@@ -677,7 +611,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         let panel = question.panel!
         panel.parent?.removeChildWindow(panel)
         question.hide()
-        pinnedImages.setQuestionVisible(false, for: id)
+        pinnedImages.setQuestionVisible(pinTranslations[id]?.isVisible == true, for: id)
+    }
+
+    private func hidePinTranslation(_ id: UUID) {
+        guard let translation = pinTranslations[id] else { return }
+        translation.panel.parent?.removeChildWindow(translation.panel)
+        translation.hide()
+        pinnedImages.setQuestionVisible(pinQuestions[id]?.isVisible == true, for: id)
+    }
+
+    private func placementObstacles(for id: UUID) -> [NSRect] {
+        let answers = pinQuestions.compactMap { key, answer in
+            key != id && answer.isVisible ? answer.panel.frame : nil
+        }
+        let translations = pinTranslations.compactMap { key, translation in
+            key != id && translation.isVisible ? translation.panel.frame : nil
+        }
+        return pinnedImages.visibleFrames(excluding: id) + answers + translations
     }
     private func leaveCurrentImage(preservePending: Bool = false) {
         if preservePending && activePin == nil && hasRequest(for: selectedURL) {
@@ -694,22 +645,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         activePin = nil
         selectedURL = nil
     }
-    private func showPinQuestion(_ id: UUID, image: NSImage, state: FloatingQuestionState = .init()) {
+    private func showPinQuestion(_ id: UUID, image: NSImage) {
         guard let position = pinnedImages.geometry(for: id),
               let parent = pinnedImages.window(for: id) else { return }
+        hidePinTranslation(id)
         let question: FloatingQuestionController
+        var initialRequest: ModelRequest?
         if let existing = pinQuestions[id] {
             question = existing
         } else {
-            question = FloatingQuestionController(state: state)
+            let turns = id == activePin ? completedTurns : savedChats[id]?.completedTurns ?? []
+            question = FloatingQuestionController(state: turns.last ?? .init(), history: Array(turns.dropLast()))
+            initialRequest = request(for: file(for: id))
             pinQuestions[id] = question
-            question.placementObstacles = { [weak self] in
-                guard let self else { return [] }
-                let answers = self.pinQuestions.compactMap { key, panel in
-                    key != id && panel.isVisible ? panel.panel.frame : nil
-                }
-                return self.pinnedImages.visibleFrames(excluding: id) + answers
-            }
+            question.placementObstacles = { [weak self] in self?.placementObstacles(for: id) ?? [] }
             question.onHighlight = { [weak self] in self?.pinnedImages.setHighlighted($0, for: id) }
             let select: () -> Bool = { [weak self] in
                 guard let self, !self.captureActive else { return false }
@@ -729,18 +678,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             question.onMainWindow = { [weak self] in if select() { self?.showMainWindow() } }
             question.onReconnect = { [weak self] in if select(), self?.ready == false { self?.reconnect() } }
             question.onDismiss = { [weak self] in self?.hidePinQuestion(id) }
+            question.onTranslate = { [weak self] in self?.openPinTranslation(id, image: image) }
+            question.hasTranslationPanel = { [weak self] in self?.pinTranslations[id] != nil }
         }
         let panel = question.panel!
         if panel.parent !== parent {
             parent.addChildWindow(panel, ordered: .above)
         }
         question.show(rect: position.rect, visibleFrame: position.visibleFrame)
+        if let initialRequest, let text = initialRequest.question {
+            let queued = initialRequest.id != runningRequest?.id
+            question.beginQuestion(text, queued: queued)
+            if !queued, let answer = chat(for: initialRequest.file)?.latestAnswer { question.appendAnswer(answer) }
+        }
+        pinPanels[id] = .question
         pinnedImages.setQuestionVisible(true, for: id)
     }
-    private func selectPin(_ id: UUID, image: NSImage) {
+    private func selectPin(_ id: UUID, image: NSImage, showQuestion: Bool = true) {
         guard !captureActive else { return }
         if activePin == id {
-            showPinQuestion(id, image: image)
+            if showQuestion { showPinQuestion(id, image: image) }
             return
         }
         leaveCurrentImage(preservePending: true)
@@ -753,23 +710,290 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             transcript.textStorage?.setAttributedString(chat.transcript)
             transcript.scrollToEndOfDocument(nil)
             lastAnswer = chat.latestAnswer
+            completedTurns = chat.completedTurns
             pendingImage = chat.pendingImage
             status.stringValue = chat.message
-            showPinQuestion(id, image: image)
+            if showQuestion { showPinQuestion(id, image: image) }
         } else {
             // Pin first: even a crop too large for the model remains usable on the desktop.
-            showPinQuestion(id, image: image)
+            if showQuestion { showPinQuestion(id, image: image) }
             prepareImage(image, name: "置顶截图")
         }
+        updateControls()
+    }
+
+    private func openPinTranslation(_ id: UUID, image: NSImage, language: TranslationLanguage? = nil) {
+        guard !captureActive, let position = pinnedImages.geometry(for: id),
+              let parent = pinnedImages.window(for: id) else { return }
+        // A pin already owns an image and any earlier questions, even when selected elsewhere.
+        if activePin != id && savedChats[id] == nil { selectPin(id, image: image, showQuestion: false) }
+        hidePinQuestion(id)
+        let previous = pinTranslations[id]
+        let target = language ?? translationLanguage
+        let translation = previous ?? FloatingTranslationController(language: target)
+        if previous == nil {
+            pinTranslations[id] = translation
+            translation.placementObstacles = { [weak self] in self?.placementObstacles(for: id) ?? [] }
+            translation.onHighlight = { [weak self] in self?.pinnedImages.setHighlighted($0, for: id) }
+            translation.onStart = { [weak self] in self?.submitTranslation(for: id, language: $0) }
+            translation.onCancel = { [weak self] in
+                guard let self, let file = self.file(for: id),
+                      let request = self.request(for: file), request.question == nil else { return }
+                self.cancelRequest(for: file)
+            }
+            translation.onDismiss = { [weak self] in self?.hidePinTranslation(id) }
+            translation.onReturnToQuestion = { [weak self] in
+                self?.translationFollowUps.remove(id)
+                self?.selectPin(id, image: image)
+            }
+            translation.onFollowUp = { [weak self] in
+                guard let self, !self.captureActive else { return }
+                self.selectPin(id, image: image)
+                self.translationFollowUps.insert(id)
+                self.pinQuestions[id]?.composeFollowUp()
+            }
+            translation.onReconnect = { [weak self] in
+                if self?.connectionError != nil { self?.reconnect() }
+            }
+            translation.onMainWindow = { [weak self] in
+                guard let self, !self.captureActive else { return }
+                self.selectPin(id, image: image, showQuestion: false)
+                self.showMainWindow()
+            }
+        }
+        if translation.panel.parent !== parent { parent.addChildWindow(translation.panel, ordered: .above) }
+        translation.show(rect: position.rect, visibleFrame: position.visibleFrame)
+        pinPanels[id] = .translation
+        pinnedImages.setQuestionVisible(true, for: id)
+        if previous == nil {
+            if file(for: id) == nil {
+                translation.finish(error: "无法准备这张截图，请缩小范围后重新框选。")
+            } else if UserDefaults.standard.bool(forKey: Self.translationConsentKey) {
+                submitTranslation(for: id, language: target)
+            }
+        }
+    }
+
+    private func file(for id: UUID) -> URL? {
+        id == activePin ? selectedURL : savedChats[id]?.file
+    }
+
+    private func activePins() -> [PinSnapshot] {
+        pinnedImages.snapshots.filter { !pinUndo.contains($0.id) }
+    }
+
+    private func updatePinLists(includeStatus: Bool = false) {
+        let pins = activePins()
+        let queued = waitingRequests.filter { request in
+            pinID(for: request.file).map { !pinUndo.contains($0) } ?? true
+        }
+        let rows = pins.map { pin -> PinListItem in
+            let question = pinQuestions[pin.id]
+            let translation = pinTranslations[pin.id]
+            let file = file(for: pin.id)
+            let task = request(for: file)
+            let turns = pin.id == activePin ? completedTurns : savedChats[pin.id]?.completedTurns ?? []
+            let title = task?.question ?? question?.latestQuestion ?? turns.last?.latestQuestion ?? ""
+            let canReopen = !turns.isEmpty || translation?.hasTranslation == true
+            let condition: String
+            if let task {
+                if task.id == runningRequest?.id { condition = task.question == nil ? "翻译中…" : "生成中…" }
+                else { condition = "排队中" }
+            } else if pinPanels[pin.id] == .translation, translation?.hasTranslation == true {
+                condition = "已翻译"
+            } else if !turns.isEmpty {
+                condition = "已回答 · \(turns.count)轮"
+            } else if pinPanels[pin.id] == .translation, translation?.hasError == true {
+                condition = "翻译未完成"
+            } else if question?.hasError == true {
+                condition = "回答未完成"
+            } else {
+                condition = canReopen ? "已回答" : "仅贴图"
+            }
+            if let question {
+                if question.pinNumber != pin.number {
+                    question.pinNumber = pin.number
+                    question.pinAccent = PinAccent.color(for: pin.number)
+                }
+                question.showsPinNumber = pinnedImages.showsNumber(for: pin.id)
+                if let index = queued.firstIndex(where: { $0.file == file }) {
+                    question.setQueueAhead(index + (runningRequest == nil ? 0 : 1))
+                }
+            }
+            translation?.pinNumber = pin.number
+            translation?.showsPinNumber = pinnedImages.showsNumber(for: pin.id)
+            pinnedImages.setContentState(condition, canReopen: canReopen, for: pin.id)
+            return PinListItem(id: pin.id, number: pin.number, image: pin.image,
+                               title: title.isEmpty ? (translation == nil ? "仅贴图" : "截图翻译") : title,
+                               status: condition)
+        }
+        workbench?.updatePins(rows, selected: activePin)
+        workbench?.refresh(ready: ready, disconnected: connectionError != nil, hasPin: activePin != nil)
+        if includeStatus || statusPopover.isShown { refreshStatusPopover(rows: rows) }
+    }
+
+    private func refreshStatusPopover(rows: [PinListItem]) {
+        let screen = statusItem?.button?.window?.screen ?? NSScreen.screens.first
+        let current = rows.filter { pinnedImages.window(for: $0.id)?.screen == screen }
+        statusPins.refresh(items: current, totalCount: rows.count, ready: ready, disconnected: connectionError != nil,
+                           hidden: pinsHidden, hotKeyAvailable: captureHotKeyAvailable, target: translationLanguage)
+        statusPopover.contentSize = statusPins.preferredContentSize
+    }
+
+    func selectWorkbenchPin(_ id: UUID) {
+        guard let pin = activePins().first(where: { $0.id == id }) else { return }
+        selectPin(id, image: pin.image, showQuestion: false)
+        updateControls()
+    }
+
+    private func reopenPinPanel(_ id: UUID) {
+        guard let pin = activePins().first(where: { $0.id == id }) else { return }
+        if pinPanels[id] == .translation {
+            openPinTranslation(id, image: pin.image)
+        } else {
+            selectPin(id, image: pin.image)
+        }
+    }
+
+    private func setPinDisplayed(_ displayed: Bool, id: UUID) {
+        if displayed {
+            pinnedImages.setDisplayed(true, for: id)
+            if let position = pinnedImages.geometry(for: id), let previous = hiddenPanels.removeValue(forKey: id) {
+                switch previous {
+                case .question: pinQuestions[id]?.show(rect: position.rect, visibleFrame: position.visibleFrame, focus: false)
+                case .translation: pinTranslations[id]?.show(rect: position.rect, visibleFrame: position.visibleFrame)
+                }
+            }
+        } else {
+            if pinQuestions[id]?.isVisible == true {
+                hiddenPanels[id] = .question
+                pinQuestions[id]?.hide()
+            } else if pinTranslations[id]?.isVisible == true {
+                hiddenPanels[id] = .translation
+                pinTranslations[id]?.hide()
+            }
+            pinnedImages.setDisplayed(false, for: id)
+        }
+    }
+
+    @objc private func toggleAllPins() {
+        guard !captureActive, !activePins().isEmpty else { return }
+        setAllPinsHidden(!pinsHidden)
+    }
+
+    private func setAllPinsHidden(_ hidden: Bool) {
+        guard hidden != pinsHidden else { return }
+        pinsHidden = hidden
+        for pin in activePins() { setPinDisplayed(!hidden, id: pin.id) }
+        updateControls()
+    }
+
+    private func requestClosePin(_ id: UUID) {
+        guard let pin = activePins().first(where: { $0.id == id }) else { return }
+        let turns = id == activePin ? completedTurns : savedChats[id]?.completedTurns ?? []
+        let shouldOfferUndo = !turns.isEmpty || hasRequest(for: file(for: id)) || pinQuestions[id]?.hasPersistentAnswer == true ||
+            pinTranslations[id]?.hasTranslation == true
+        guard shouldOfferUndo else { pinnedImages.close(id); return }
+        setPinDisplayed(false, id: id)
+        pinUndo.show(for: id, number: pin.number)
+        updateControls()
+    }
+
+    private func configurePinUndo() {
+        pinUndo.onUndo = { [weak self] id in
+            guard let self else { return }
+            if !self.pinsHidden { self.setPinDisplayed(true, id: id) }
+            self.startNextRequest()
+            self.updateControls()
+        }
+        pinUndo.onExpire = { [weak self] ids in
+            guard let self else { return }
+            for id in ids { self.pinnedImages.close(id) }
+            self.startNextRequest()
+            self.updateControls()
+        }
+        pinUndo.onAvailabilityChange = { [weak self] available in
+            guard let self else { return }
+            if available { _ = self.undoPinHotKey.register() }
+            else { self.undoPinHotKey.unregister() }
+        }
+        undoPinHotKey.onPress = { [weak self] in self?.pinUndo.undoLatest() }
+    }
+
+    private func configureStatusPopover() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        item.button?.image = NSImage(systemSymbolName: "viewfinder", accessibilityDescription: "ScreenAsk 截图与贴图")
+        item.button?.toolTip = "ScreenAsk · 截图与贴图"
+        item.button?.target = self
+        item.button?.action = #selector(toggleStatusPopover)
+        statusItem = item
+        statusPopover.behavior = .transient
+        statusPopover.contentViewController = statusPins
+        statusPins.onCapture = { [weak self] in self?.startCapture() }
+        statusPins.onTranslate = { [weak self] in self?.startTranslationCapture() }
+        statusPins.onReconnect = { [weak self] in self?.reconnect() }
+        statusPins.onRetryHotKey = { [weak self] in self?.enableCaptureHotKey() }
+        statusPins.onLanguage = { [weak self] target in
+            UserDefaults.standard.set(target.rawValue, forKey: Self.translationLanguageKey)
+            self?.updatePinLists()
+        }
+        statusPins.onLocate = { [weak self] id in
+            self?.statusPopover.close()
+            self?.setAllPinsHidden(false)
+            self?.pinnedImages.locate(id)
+        }
+        statusPins.onClosePin = { [weak self] id in self?.requestClosePin(id) }
+        statusPins.onTogglePins = { [weak self] in self?.toggleAllPins() }
+        statusPins.onCloseAll = { [weak self] in self?.closePins() }
+        statusPins.onMainWindow = { [weak self] in self?.showMainWindow() }
+        statusPins.onQuit = { NSApp.terminate(nil) }
+    }
+
+    @objc private func toggleStatusPopover() {
+        if statusPopover.isShown { statusPopover.close() }
+        else if let button = statusItem?.button {
+            updatePinLists(includeStatus: true)
+            statusPopover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        }
+    }
+
+    private func submitTranslation(for id: UUID, language: TranslationLanguage) {
+        guard !captureActive, !shuttingDown, let translation = pinTranslations[id], let file = file(for: id) else { return }
+        if let request = request(for: file) {
+            if request.question != nil { translation.finish(error: "请等这张图的回答结束后再翻译。") }
+            return
+        }
+        UserDefaults.standard.set(true, forKey: Self.translationConsentKey)
+        if !ready && connectionError != nil { reconnect() }
+        if let connectionError, !ready {
+            translation.finish(error: connectionError)
+            return
+        }
+        translation.begin(language: language, queued: busy || !ready)
+        if !ready { translation.setWaitingForConnection() }
+        waitingRequests.append(ModelRequest(file: file, content: .translation(id, language)))
+        startNextRequest()
         updateControls()
     }
     func configureCapture() {
         captureController.onComplete = { [weak self] selection in
             guard let self = self else { return }
             self.captureActive = false
+            let translation = self.captureTranslation
+            self.captureTranslation = nil
+            let previous = self.applicationBeforeHotKey
             self.applicationBeforeHotKey = nil
+            self.setAllPinsHidden(false)
             let id = self.pinnedImages.pin(image: selection.image, rect: selection.rect, visibleFrame: selection.visibleFrame)
-            self.selectPin(id, image: selection.image)
+            if selection.pinOnly {
+                if let previous, !previous.isTerminated { previous.activate() }
+            } else if let translation {
+                self.openPinTranslation(id, image: selection.image, language: translation)
+                if let previous, !previous.isTerminated { previous.activate() }
+            } else {
+                self.selectPin(id, image: selection.image)
+            }
+            self.updateControls()
         }
         captureController.onCancel = { [weak self] in self?.restoreAfterCapture() }
         captureController.onError = { [weak self] failure in
@@ -798,13 +1022,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             }
         }
         pinnedImages.onAsk = { [weak self] id, image, _, _ in self?.selectPin(id, image: image) }
+        pinnedImages.onTranslate = { [weak self] id, image in self?.openPinTranslation(id, image: image) }
+        pinnedImages.onReopen = { [weak self] id in self?.reopenPinPanel(id) }
+        pinnedImages.onCloseRequested = { [weak self] id in self?.requestClosePin(id) }
+        pinnedImages.onHighlightRequest = { [weak self] id, highlighted in
+            self?.pinQuestions[id]?.setPinHighlighted(highlighted)
+            self?.pinTranslations[id]?.setPinHighlighted(highlighted)
+        }
         pinnedImages.onGeometryChange = { [weak self] id, rect, visible in
             self?.pinQuestions[id]?.updateAnchor(rect: rect, visibleFrame: visible)
+            self?.pinTranslations[id]?.updateAnchor(rect: rect, visibleFrame: visible)
+            self?.updatePinLists()
         }
         pinnedImages.onClose = { [weak self] id in
             guard let self = self else { return }
             self.hidePinQuestion(id)
+            self.hidePinTranslation(id)
             self.pinQuestions.removeValue(forKey: id)
+            self.pinTranslations.removeValue(forKey: id)
+            self.translationFollowUps.remove(id)
+            self.pinPanels.removeValue(forKey: id)
+            self.hiddenPanels.removeValue(forKey: id)
             if id == self.activePin {
                 self.activePin = nil // Its current conversation is still available in the main window.
                 if let file = self.selectedURL, !self.shuttingDown { self.cancelRequest(for: file) }
@@ -812,22 +1050,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 if !self.shuttingDown { self.cancelRequest(for: file) }
                 if self.runningRequest?.file != file || self.shuttingDown { self.discardFile(file) }
             }
+            if self.activePins().isEmpty { self.pinsHidden = false }
+            if !self.shuttingDown { self.updateControls() }
         }
-        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        item.button?.image = NSImage(systemSymbolName: "viewfinder", accessibilityDescription: "ScreenAsk 截图与贴图")
-        item.button?.toolTip = "ScreenAsk · 截图与贴图"
-        let menu = NSMenu()
-        for (title, action) in [("截图提问", #selector(startCapture)), ("打开主窗口", #selector(showMainWindow)), ("关闭全部贴图", #selector(closePins))] {
-            let entry = menu.addItem(withTitle: title, action: action, keyEquivalent: "")
-            entry.target = self
-        }
-        menu.addItem(.separator())
-        retryHotKeyItem.target = self
-        retryHotKeyItem.action = #selector(enableCaptureHotKey)
-        menu.addItem(retryHotKeyItem)
-        menu.addItem(withTitle: "退出 ScreenAsk", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
-        item.menu = menu
-        statusItem = item
+        configureStatusPopover()
+        configurePinUndo()
+        togglePinsHotKey.onPress = { [weak self] in self?.toggleAllPins() }
+        _ = togglePinsHotKey.register()
         captureHotKey.onPress = { [weak self] in
             guard let self, !self.captureActive, !self.shuttingDown,
                   NSApp.modalWindow == nil, !NSApp.windows.contains(where: { $0.attachedSheet != nil }) else { return }
@@ -840,28 +1069,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         enableCaptureHotKey()
     }
     @objc func enableCaptureHotKey() {
-        let result = captureHotKey.register()
-        let enabled = result == 0
-        retryHotKeyItem.isHidden = enabled
-        statusItem?.menu?.items.first?.title = enabled ? "截图提问（F2）" : "截图提问（F2 暂不可用）"
-        captureHint.stringValue = enabled
-            ? "按 F2 框选，截图会自动置顶。在贴图右下角输入问题，按回车发送。"
-            : "F2 暂不可用。可点击「截图」，或在释放 F2 后从菜单栏重新启用。"
+        captureHotKeyAvailable = captureHotKey.register() == 0
+        updatePinLists()
     }
     @objc func startCapture() {
+        beginCapture(translation: nil)
+    }
+    @objc func startTranslationCapture() {
+        beginCapture(translation: translationLanguage)
+    }
+    private func beginCapture(translation: TranslationLanguage?) {
         guard !captureActive, !shuttingDown, NSApp.modalWindow == nil,
               !NSApp.windows.contains(where: { $0.attachedSheet != nil }) else { return }
+        if let front = NSWorkspace.shared.frontmostApplication,
+           front.processIdentifier != ProcessInfo.processInfo.processIdentifier { applicationBeforeHotKey = front }
         restoreMainAfterCapture = window.isVisible
         restoreFloatingAfterCapture = floatingQuestion?.isVisible == true
+        statusPopover.close()
+        captureTranslation = translation
         captureActive = true
         window.orderOut(nil)
         // ScreenCaptureKit excludes our windows. Visible answers can stay with their pins.
         updateControls()
         // Let the menu and app windows disappear before freezing the displays.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in self?.captureController.start() }
+        let instruction = translation.map { "截图翻译 · 译成\($0.title)" }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+            guard let self, self.captureActive, !self.shuttingDown else { return }
+            self.captureController.start(instruction: instruction)
+        }
     }
     func restoreAfterCapture() {
         captureActive = false
+        captureTranslation = nil
         let previous = applicationBeforeHotKey
         applicationBeforeHotKey = nil
         if restoreMainAfterCapture {
@@ -874,13 +1113,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         updateControls()
     }
     @objc func showMainWindow() {
+        statusPopover.close()
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
         if window.isMiniaturized { window.deminiaturize(nil) }
         window.makeKeyAndOrderFront(nil)
+        workbench?.refreshCodeBlocks()
     }
     @objc func pinSelectedImage() {
         guard let image = preview.image else { return }
+        setAllPinsHidden(false)
         let position = activePin.flatMap { pinnedImages.geometry(for: $0) }
         guard let visible = position?.visibleFrame ?? window.screen?.visibleFrame ?? NSScreen.main?.visibleFrame else { return }
         let scale = min(1, min(visible.width * 0.6 / max(image.size.width, 1), visible.height * 0.6 / max(image.size.height, 1)))
@@ -890,18 +1132,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         if activePin == nil {
             // An imported image already has an active model session. Adopt it without resetting its history.
             activePin = id
-            let state = FloatingQuestionState(latestAnswer: lastAnswer, showsAnswer: !lastAnswer.isEmpty)
-            showPinQuestion(id, image: image, state: state)
-            if let request = runningRequest, request.file == selectedURL {
-                floatingQuestion?.beginQuestion(request.text)
-                floatingQuestion?.appendAnswer(lastAnswer)
-            } else if let request = waitingRequests.first(where: { $0.file == selectedURL }) {
-                floatingQuestion?.beginQuestion(request.text, queued: true)
-            }
-            updateControls()
+            showPinQuestion(id, image: image)
         }
+        updateControls()
     }
-    @objc func closePins() { pinnedImages.closeAll() }
+    @objc func closePins() {
+        pinUndo.clear()
+        pinnedImages.closeAll()
+        updateControls()
+    }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool { false }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func windowShouldClose(_ sender: NSWindow) -> Bool {
@@ -915,6 +1154,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     func applicationWillTerminate(_ notification: Notification) {
         shuttingDown = true
         captureHotKey.unregister()
+        togglePinsHotKey.unregister()
+        undoPinHotKey.unregister()
+        pinUndo.clear()
         captureController.cancel()
         let files = Set([selectedURL, runningRequest?.file].compactMap { $0 } +
                         waitingRequests.map(\.file) + savedChats.values.compactMap(\.file))

@@ -4,8 +4,15 @@ output_dir=${SCREENASK_BUILD_DIR:-${0:A:h}}
 output_dir=${output_dir:A}
 cd "${0:A:h}"
 target="$output_dir/ScreenAsk.app"
-identity=${SCREENASK_SIGNING_IDENTITY--}
-sources=(ScreenAsk.swift Capture.swift CaptureHotKey.swift FloatingQuestionPanel.swift PinnedImage.swift)
+signing_preference="$HOME/Library/Application Support/ScreenAsk/signing-identity"
+if [[ -v SCREENASK_SIGNING_IDENTITY ]]; then
+    identity=$SCREENASK_SIGNING_IDENTITY
+elif [[ -f "$signing_preference" ]]; then
+    identity=$(<"$signing_preference")
+else
+    identity=-
+fi
+sources=(ScreenAsk.swift Capture.swift CaptureHotKey.swift FloatingQuestionPanel.swift FloatingTranslationPanel.swift PinnedImage.swift StatusPinsPopover.swift PinUndoToast.swift Workbench.swift)
 architecture=$(uname -m)
 sdk=$(xcrun --sdk macosx --show-sdk-path)
 compiler=$(xcrun --sdk macosx --find swiftc)
@@ -19,7 +26,7 @@ if [[ "$identity" != "-" ]]; then
         }
         END { if (count != 1) exit 1; print hash }
     '); then
-        print -u2 "没有找到唯一有效的签名身份。请检查 SCREENASK_SIGNING_IDENTITY 的证书全名或 SHA-1。"
+        print -u2 "没有找到固定签名身份。请检查钥匙串、SCREENASK_SIGNING_IDENTITY 或本机签名设置。现有应用未修改。"
         exit 1
     fi
 fi
