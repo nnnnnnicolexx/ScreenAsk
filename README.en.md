@@ -28,6 +28,8 @@ The images show the current macOS interface with sample content.
 
 Choose **截图翻译** (capture and translate) from the menu bar and select a region. Confirm with **开始翻译** the first time. After that, releasing the selection submits it. For an existing pin, right-click and choose **翻译此图** (translate this image). Each translation stays next to its source so you can compare several at once.
 
+After choosing capture and translate, use **F2** to keep translating. Each capture renews the mode. After five minutes of inactivity, F2 returns to capture and ask. Choose **截图提问** from the menu bar to switch back immediately.
+
 ![Two source screenshots displayed next to their individual translations](docs/images/screenask-translation.png)
 
 The default target is Simplified Chinese. Use the language menu above a translation to retranslate that pin. Copy the text with **复制译文**, or click **追问** to ask about the screenshot and its translation.

@@ -121,6 +121,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     var statusItem: NSStatusItem?
     var captureActive = false
     private var captureTranslation: TranslationLanguage?
+    private var translationModeDeadline: ContinuousClock.Instant?
+    private var captureModeExpiration: Task<Void, Never>?
+    private var usesTranslationMode: Bool {
+        translationModeDeadline.map { ContinuousClock.now < $0 } ?? false
+    }
     var restoreMainAfterCapture = false
     var restoreFloatingAfterCapture = false
     private static let imagePreparedMessage = "截图已准备好。输入问题后点击发送。"
@@ -147,9 +152,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         main.addItem(application)
         let captureMenu = NSMenuItem()
         let captureSubmenu = NSMenu(title: "截图")
-        let captureItem = captureSubmenu.addItem(withTitle: "截图提问", action: #selector(startCapture), keyEquivalent: "2")
+        let captureItem = captureSubmenu.addItem(withTitle: "按当前模式截图", action: #selector(startCapture), keyEquivalent: "2")
         captureItem.keyEquivalentModifierMask = [.command, .shift]
         captureItem.target = self
+        let questionItem = captureSubmenu.addItem(withTitle: "截图提问", action: #selector(startQuestionCapture), keyEquivalent: "")
+        questionItem.target = self
         let translateItem = captureSubmenu.addItem(withTitle: "截图翻译", action: #selector(startTranslationCapture), keyEquivalent: "")
         translateItem.target = self
         let pinItem = captureSubmenu.addItem(withTitle: "贴图置顶", action: #selector(pinSelectedImage), keyEquivalent: "")
@@ -654,9 +661,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         if let existing = pinQuestions[id] {
             question = existing
         } else {
-            let turns = id == activePin ? completedTurns : savedChats[id]?.completedTurns ?? []
+            // A fresh pin opens before its image file is ready. Only restore history owned by its file.
+            let file = file(for: id)
+            let turns = file.flatMap { chat(for: $0)?.completedTurns } ?? []
             question = FloatingQuestionController(state: turns.last ?? .init(), history: Array(turns.dropLast()))
-            initialRequest = request(for: file(for: id))
+            initialRequest = request(for: file)
             pinQuestions[id] = question
             question.placementObstacles = { [weak self] in self?.placementObstacles(for: id) ?? [] }
             question.onHighlight = { [weak self] in self?.pinnedImages.setHighlighted($0, for: id) }
@@ -836,7 +845,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         let screen = statusItem?.button?.window?.screen ?? NSScreen.screens.first
         let current = rows.filter { pinnedImages.window(for: $0.id)?.screen == screen }
         statusPins.refresh(items: current, totalCount: rows.count, ready: ready, disconnected: connectionError != nil,
-                           hidden: pinsHidden, hotKeyAvailable: captureHotKeyAvailable, target: translationLanguage)
+                           hidden: pinsHidden, hotKeyAvailable: captureHotKeyAvailable, target: translationLanguage,
+                           translationMode: usesTranslationMode)
         statusPopover.contentSize = statusPins.preferredContentSize
     }
 
@@ -929,7 +939,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         statusItem = item
         statusPopover.behavior = .transient
         statusPopover.contentViewController = statusPins
-        statusPins.onCapture = { [weak self] in self?.startCapture() }
+        statusPins.onCapture = { [weak self] in self?.startQuestionCapture() }
         statusPins.onTranslate = { [weak self] in self?.startTranslationCapture() }
         statusPins.onReconnect = { [weak self] in self?.reconnect() }
         statusPins.onRetryHotKey = { [weak self] in self?.enableCaptureHotKey() }
@@ -981,6 +991,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             self.captureActive = false
             let translation = self.captureTranslation
             self.captureTranslation = nil
+            if translation != nil { self.rememberTranslationMode(true) }
             let previous = self.applicationBeforeHotKey
             self.applicationBeforeHotKey = nil
             self.setAllPinsHidden(false)
@@ -1073,14 +1084,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         updatePinLists()
     }
     @objc func startCapture() {
+        beginCapture(translation: usesTranslationMode ? translationLanguage : nil)
+    }
+    @objc func startQuestionCapture() {
         beginCapture(translation: nil)
     }
     @objc func startTranslationCapture() {
         beginCapture(translation: translationLanguage)
     }
+    private func rememberTranslationMode(_ enabled: Bool) {
+        captureModeExpiration?.cancel()
+        captureModeExpiration = nil
+        translationModeDeadline = nil
+        guard enabled else { return }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(300))
+        translationModeDeadline = deadline
+        captureModeExpiration = Task { [weak self] in
+            do { try await ContinuousClock().sleep(until: deadline) }
+            catch { return }
+            guard let self, self.translationModeDeadline == deadline else { return }
+            self.translationModeDeadline = nil
+            self.captureModeExpiration = nil
+            self.updatePinLists()
+        }
+    }
     private func beginCapture(translation: TranslationLanguage?) {
         guard !captureActive, !shuttingDown, NSApp.modalWindow == nil,
               !NSApp.windows.contains(where: { $0.attachedSheet != nil }) else { return }
+        rememberTranslationMode(translation != nil)
         if let front = NSWorkspace.shared.frontmostApplication,
            front.processIdentifier != ProcessInfo.processInfo.processIdentifier { applicationBeforeHotKey = front }
         restoreMainAfterCapture = window.isVisible
@@ -1153,6 +1184,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     }
     func applicationWillTerminate(_ notification: Notification) {
         shuttingDown = true
+        captureModeExpiration?.cancel()
         captureHotKey.unregister()
         togglePinsHotKey.unregister()
         undoPinHotKey.unregister()

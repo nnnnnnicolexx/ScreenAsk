@@ -26,6 +26,7 @@ final class StatusPinsPopover: NSViewController {
     private let connectionDot = NSView()
     private let reconnect = NSButton()
     private let capture = NSButton()
+    private let translate = NSButton()
     private let retryHotKey = NSButton()
     private let language = NSPopUpButton()
     private let rows = NSStackView()
@@ -64,7 +65,7 @@ final class StatusPinsPopover: NSViewController {
         connection.font = .systemFont(ofSize: 11, weight: .medium)
         connection.lineBreakMode = .byTruncatingTail
         setup(reconnect, title: "重连", action: #selector(reconnectModel))
-        setup(capture, title: "截图提问  F2", action: #selector(startCapture))
+        setup(capture, title: "截图提问", action: #selector(startCapture))
         capture.bezelStyle = .rounded
         capture.isBordered = true
         capture.bezelColor = .controlAccentColor
@@ -76,7 +77,6 @@ final class StatusPinsPopover: NSViewController {
 
         setup(retryHotKey, title: "重新启用 F2", action: #selector(registerAgain))
         root.addArrangedSubview(retryHotKey)
-        let translate = NSButton()
         setup(translate, title: "截图翻译", action: #selector(startTranslation), symbol: "character.bubble")
         translate.setContentHuggingPriority(.defaultHigh, for: .horizontal)
         language.addItems(withTitles: TranslationLanguage.allCases.map(\.title))
@@ -158,12 +158,15 @@ final class StatusPinsPopover: NSViewController {
     }
 
     func refresh(items: [PinListItem], totalCount: Int, ready: Bool, disconnected: Bool,
-                 hidden: Bool, hotKeyAvailable: Bool, target: TranslationLanguage) {
+                 hidden: Bool, hotKeyAvailable: Bool, target: TranslationLanguage, translationMode: Bool = false) {
         _ = view
         connection.stringValue = ready ? "Codex 已连接" : disconnected ? "已断开" : "连接中…"
         connectionDot.layer?.backgroundColor = (ready ? NSColor.systemGreen : disconnected ? .systemRed : .systemYellow).cgColor
         reconnect.isHidden = !disconnected
-        capture.title = hotKeyAvailable ? "截图提问  F2" : "截图提问"
+        capture.title = hotKeyAvailable && !translationMode ? "截图提问  F2" : "截图提问"
+        translate.title = hotKeyAvailable && translationMode ? "截图翻译  F2" : "截图翻译"
+        capture.setAccessibilityLabel(capture.title)
+        translate.setAccessibilityLabel(translate.title)
         retryHotKey.isHidden = hotKeyAvailable
         togglePins.title = hidden ? "显示全部贴图" : "隐藏全部贴图"
         togglePins.setAccessibilityLabel(togglePins.title)
@@ -179,7 +182,7 @@ final class StatusPinsPopover: NSViewController {
                 row.removeFromSuperview()
             }
             if items.isEmpty {
-                let empty = NSTextField(wrappingLabelWithString: totalCount == 0 ? "按 F2 框选屏幕即可贴图提问" : "当前屏幕没有贴图")
+                let empty = NSTextField(wrappingLabelWithString: totalCount == 0 ? "框选屏幕即可贴图" : "当前屏幕没有贴图")
                 empty.font = .systemFont(ofSize: 12)
                 empty.textColor = .secondaryLabelColor
                 empty.alignment = .center
