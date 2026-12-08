@@ -878,7 +878,14 @@ final class FloatingQuestionController: NSObject, NSTextViewDelegate {
         answerScroll.isHidden = !reading
         composerScroll.isHidden = !editing
         privacy.isHidden = current != .prompt || (wasSubmitted && !offline)
-        privacy.stringValue = offline ? (statusMessage.hasPrefix("正在连接") ? "正在连接 Codex…" : "连接未就绪，点「…」重新连接") : "发送时将附上此截图"
+        if offline {
+            if statusMessage.hasPrefix("等待 Codex 登录") { privacy.stringValue = "等待 Codex 登录，登录后自动连接" }
+            else if statusMessage.hasPrefix("正在连接") || statusMessage.hasPrefix("正在重新连接") {
+                privacy.stringValue = "正在连接 Codex…"
+            } else { privacy.stringValue = "连接未就绪，点「…」重新连接" }
+        } else {
+            privacy.stringValue = "发送时将附上此截图"
+        }
         privacy.toolTip = offline ? statusMessage : "发送时，截图会提交给当前 Codex 账号的模型。"
         placeholder.stringValue = current == .followUp ? "继续追问…" : offline ? "连接未就绪，可先输入…" : "对这张图提问…"
         composer.setAccessibilityPlaceholderValue(placeholder.stringValue)

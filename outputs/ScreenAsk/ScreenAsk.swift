@@ -87,6 +87,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     var currentID: String { runningRequest?.id ?? "" }
     var shuttingDown = false
     private var connectionError: String?
+    private var recoveringAccount = false
+    private var recoveryAttempts = 0
+    private var recoveryTask: Task<Void, Never>?
     let captureController = CaptureController()
     let captureHotKey = CaptureHotKey()
     let togglePinsHotKey = CaptureHotKey(.togglePins)
@@ -246,11 +249,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             if handle.availableData.isEmpty { handle.readabilityHandler = nil }
         }
         process.terminationHandler = { [weak self] _ in
-            DispatchQueue.main.async {
+            // Let stdout deliver a final account event before using the generic exit message.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
                 guard let self = self, self.backend === process, !self.shuttingDown else { return }
-                self.ready = false
-                if self.connectionError == nil {
-                    self.failConnection("连接已关闭。请确认 Codex 已登录，再点击「重新连接」。")
+                if self.recoveringAccount {
+                    self.recoverAccountConnection(self.connectionError ?? "暂时无法连接 Codex，将自动重试。")
+                } else if self.connectionError == nil {
+                    self.failConnection("连接已关闭，请点击「重新连接」。")
                 }
             }
         }
@@ -266,11 +271,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             guard let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any], let type = object["type"] as? String else { continue }
             switch type {
             case "ready":
+                let recovered = recoveringAccount
+                recoveringAccount = false
+                recoveryAttempts = 0
+                recoveryTask?.cancel()
+                recoveryTask = nil
                 ready = true
                 connectionError = nil
-                status.stringValue = selectedURL == nil ? "已连接当前 Codex 账号" : "截图已准备好，可以提问"
+                status.stringValue = recovered ? "已连接当前 Codex 账号，可以重试" :
+                    selectedURL == nil ? "已连接当前 Codex 账号" : "截图已准备好，可以提问"
                 retryButton.isHidden = true
                 startNextRequest()
+            case "connection":
+                recoverAccountConnection(object["message"] as? String ?? "Codex 登录状态有变，正在重新连接。")
             case "delta":
                 guard let request = runningRequest, object["id"] as? String == currentID,
                       !request.cancelling, let delta = object["text"] as? String else { continue }
@@ -299,7 +312,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     func command(_ value: [String: Any]) {
         guard let handle = backendInput, let data = try? JSONSerialization.data(withJSONObject: value) else { return }
         do { try handle.write(contentsOf: data + Data([10])) } catch {
-            if !shuttingDown { failConnection("连接中断，请点击「重新连接」。") }
+            if !shuttingDown {
+                if recoveringAccount { recoverAccountConnection("暂时无法连接 Codex，将自动重试。") }
+                else { failConnection("连接中断，请点击「重新连接」。") }
+            }
+        }
+    }
+    private func recoverAccountConnection(_ message: String) {
+        guard !shuttingDown else { return }
+        recoveringAccount = true
+        translationFollowUps.removeAll()
+        // Pending photos and prompts stay on their pins until the user retries with the current login.
+        failConnection(message)
+        stopBackend()
+        requireImagesOnReconnect()
+        guard recoveryTask == nil else { return }
+        let delays = [1, 3, 10, 30, 60]
+        let delay = delays[recoveryAttempts]
+        recoveryAttempts = min(recoveryAttempts + 1, delays.count - 1)
+        recoveryTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(delay)) }
+            catch { return }
+            guard let self, !self.shuttingDown, self.recoveringAccount else { return }
+            self.recoveryTask = nil
+            self.startBackend()
         }
     }
     private func failConnection(_ message: String) {
@@ -493,8 +529,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 chat.message = result
                 let length = chat.latestAnswer.utf16.count
                 if length > 0, length <= chat.transcript.length {
-                    chat.completedTurns.append(FloatingQuestionState(latestQuestion: question,
-                                                                    latestAnswer: chat.latestAnswer, showsAnswer: true))
+                    if !recoveringAccount {
+                        chat.completedTurns.append(FloatingQuestionState(latestQuestion: question,
+                                                                        latestAnswer: chat.latestAnswer, showsAnswer: true))
+                    }
                     chat.transcript.replaceCharacters(in: NSRange(location: chat.transcript.length - length, length: length),
                                                       with: renderAnswerMarkdown(chat.latestAnswer, bodySize: 14.5))
                     let copyStyle = NSMutableParagraphStyle()
@@ -557,19 +595,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         updateControls()
     }
     @objc func reconnect() {
-        let old = backend
+        recoveryTask?.cancel()
+        recoveryTask = nil
+        recoveryAttempts = 0
         if busy || !waitingRequests.isEmpty {
             failConnection("连接已重启，请重新发送。")
         }
-        command(["id": UUID().uuidString, "action": "shutdown"])
-        try? backendInput?.close()
+        stopBackend()
+        requireImagesOnReconnect()
+        startBackend()
+    }
+    private func stopBackend() {
+        let old = backend
         backend = nil
-        DispatchQueue.global().asyncAfter(deadline: .now() + 6) {
-            if let process = old, process.isRunning { process.terminate() }
+        try? backendInput?.close()
+        backendInput = nil
+        buffer = Data()
+        if let old {
+            DispatchQueue.global().asyncAfter(deadline: .now() + 8) {
+                if old.isRunning { old.terminate() }
+            }
         }
+    }
+    private func requireImagesOnReconnect() {
         pendingImage = selectedURL != nil
         for id in Array(savedChats.keys) { savedChats[id]?.pendingImage = true }
-        startBackend()
     }
     private func discardFile(_ url: URL?) {
         guard let url else { return }
@@ -974,6 +1024,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             return
         }
         UserDefaults.standard.set(true, forKey: Self.translationConsentKey)
+        if recoveringAccount {
+            translation.finish(error: connectionError ?? "正在重新连接 Codex。连接后请点「重试」。")
+            return
+        }
         if !ready && connectionError != nil { reconnect() }
         if let connectionError, !ready {
             translation.finish(error: connectionError)
@@ -1185,6 +1239,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     func applicationWillTerminate(_ notification: Notification) {
         shuttingDown = true
         captureModeExpiration?.cancel()
+        recoveryTask?.cancel()
         captureHotKey.unregister()
         togglePinsHotKey.unregister()
         undoPinHotKey.unregister()
