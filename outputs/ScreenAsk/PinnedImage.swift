@@ -55,9 +55,11 @@ final class PinnedImageController {
         }
         pin.onCloseRequested = { [weak self] in self?.requestClose(id) }
         pin.onClose = { [weak self] in
-            self?.pins.removeValue(forKey: id)
-            self?.refreshBadges()
-            self?.onClose?(id)
+            guard let self else { return }
+            self.pins.removeValue(forKey: id)
+            if self.pins.isEmpty { self.nextNumber = 1 }
+            self.refreshBadges()
+            self.onClose?(id)
         }
         pins[id] = pin
         pin.show(entrance: true)
