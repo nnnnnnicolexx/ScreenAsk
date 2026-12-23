@@ -20,6 +20,7 @@ final class StatusPinsPopover: NSViewController {
     var onTogglePins: (() -> Void)?
     var onCloseAll: (() -> Void)?
     var onMainWindow: (() -> Void)?
+    var onHistory: (() -> Void)?
     var onQuit: (() -> Void)?
 
     private let connection = NSTextField(labelWithString: "连接中…")
@@ -118,6 +119,9 @@ final class StatusPinsPopover: NSViewController {
         let open = NSButton()
         setup(open, title: "打开主窗口", action: #selector(openMain))
         root.addArrangedSubview(commandRow(open, shortcut: "⌘0"))
+        let history = NSButton()
+        setup(history, title: "每日记录", action: #selector(openHistory), symbol: "clock.arrow.circlepath")
+        root.addArrangedSubview(commandRow(history))
         setup(closeAll, title: "关闭全部贴图", action: #selector(closePins))
         root.addArrangedSubview(commandRow(closeAll))
         let quit = NSButton()
@@ -214,6 +218,7 @@ final class StatusPinsPopover: NSViewController {
     @objc private func toggleVisiblePins() { onTogglePins?() }
     @objc private func closePins() { onCloseAll?() }
     @objc private func openMain() { onMainWindow?() }
+    @objc private func openHistory() { onHistory?() }
     @objc private func quitApp() { onQuit?() }
 }
 

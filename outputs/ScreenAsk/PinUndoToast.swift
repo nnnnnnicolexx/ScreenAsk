@@ -69,10 +69,16 @@ final class PinUndoToast: NSObject {
     }
 
     @objc func undoLatest() {
-        guard let last = entries.popLast() else { return }
+        guard let id = entries.last?.id else { return }
+        undo(id)
+    }
+
+    func undo(_ id: UUID) {
+        guard let index = entries.firstIndex(where: { $0.id == id }) else { return }
+        entries.remove(at: index)
         refresh()
         if !available { onAvailabilityChange?(false) }
-        onUndo?(last.id)
+        onUndo?(id)
     }
 
     func clear() {

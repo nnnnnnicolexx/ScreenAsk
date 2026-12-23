@@ -271,7 +271,7 @@ final class WorkbenchView: NSSplitView, NSSplitViewDelegate, NSTableViewDataSour
         app.spinner.isDisplayedWhenStopped = false
         app.spinner.widthAnchor.constraint(equalToConstant: 12).isActive = true
         app.spinner.heightAnchor.constraint(equalToConstant: 12).isActive = true
-        let privacy = NSTextField(labelWithString: "提交时附上所选截图 · 不保存历史")
+        let privacy = NSTextField(labelWithString: "提交时附上所选截图 · 历史记录保存在本机")
         privacy.font = .systemFont(ofSize: 11.5)
         privacy.textColor = .secondaryLabelColor
         privacy.setContentCompressionResistancePriority(.required, for: .horizontal)

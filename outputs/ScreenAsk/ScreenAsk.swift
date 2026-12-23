@@ -74,6 +74,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         let content: Content
         var cancelling = false
         var receivedAnswer = false
+        var historyRecordID: UUID?
+        var historyAnswer = ""
 
         var question: String? {
             if case .question(let text, _) = content { return text }
@@ -97,6 +99,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     private let pinUndo = PinUndoToast()
     private let statusPopover = NSPopover()
     private let statusPins = StatusPinsPopover()
+    private var historyStore: HistoryStore?
+    private var historyWindow: HistoryWindowController?
+    private var historyRecordIDs: [URL: UUID] = [:]
+    private var historyWarning: String?
     private(set) var captureHotKeyAvailable = false
     private var pinsHidden = false
     private enum PinPanel { case question, translation }
@@ -131,6 +137,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     }
     var restoreMainAfterCapture = false
     var restoreFloatingAfterCapture = false
+    private var restoreHistoryAfterCapture = false
     private static let imagePreparedMessage = "截图已准备好。输入问题后点击发送。"
     private static let answerCopy = NSAttributedString.Key("ScreenAskAnswerCopy")
     private static let translationConsentKey = "ScreenAsk.HasConfirmedScreenshotTranslation"
@@ -141,6 +148,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        configureHistory()
         buildMenu()
         buildWindow()
         configureCapture()
@@ -168,6 +176,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         reset.target = self
         let open = captureSubmenu.addItem(withTitle: "打开主窗口", action: #selector(showMainWindow), keyEquivalent: "0")
         open.target = self
+        let history = captureSubmenu.addItem(withTitle: "每日记录", action: #selector(showHistoryWindow), keyEquivalent: "")
+        history.target = self
         let toggle = captureSubmenu.addItem(withTitle: "隐藏或显示全部贴图", action: #selector(toggleAllPins), keyEquivalent: "h")
         toggle.keyEquivalentModifierMask = [.command, .option]
         toggle.target = self
@@ -463,7 +473,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         status.stringValue = queued ? "等待上一条回答…" : "正在回答…"
         floatingQuestion?.beginQuestion(question, queued: queued)
         let context = activePin.flatMap { translationFollowUps.contains($0) ? pinTranslations[$0]?.translatedText : nil }
-        waitingRequests.append(ModelRequest(file: file, content: .question(question, translationContext: context)))
+        var request = ModelRequest(file: file, content: .question(question, translationContext: context))
+        beginHistory(for: &request)
+        waitingRequests.append(request)
         startNextRequest()
         updateControls()
     }
@@ -482,7 +494,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             return !pinUndo.contains(id)
         }) {
             let request = waitingRequests.remove(at: index)
-            guard let chat = chat(for: request.file) else { continue }
+            guard let chat = chat(for: request.file) else {
+                finishHistory(for: request, cancelled: true, error: nil, finalText: nil)
+                continue
+            }
             runningRequest = request
             switch request.content {
             case .question(let question, let translationContext):
@@ -490,7 +505,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 questionPanel(for: request.file)?.setQueued(false)
                 var fields = ["id": request.id, "action": "ask", "text": question,
                               "session": request.file.lastPathComponent]
-                if chat.pendingImage { fields["imagePath"] = request.file.path }
+                if chat.pendingImage {
+                    fields["imagePath"] = request.file.path
+                    if let context = historyContext(for: request) { fields["historyContext"] = context }
+                }
                 if let translationContext, !translationContext.isEmpty { fields["translationContext"] = translationContext }
                 command(fields)
             case .translation(let id, let language):
@@ -503,6 +521,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     }
     private func receiveAnswer(_ delta: String, for request: ModelRequest) {
         guard !delta.isEmpty else { return }
+        runningRequest?.historyAnswer += delta
         if case .translation(let id, _) = request.content {
             pinTranslations[id]?.append(delta)
             return
@@ -517,6 +536,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     private func finishRequest(_ request: ModelRequest, cancelled: Bool = false, error: String? = nil,
                                reloadImage: Bool = false, finalText: String? = nil) {
         let wasRunning = runningRequest?.id == request.id
+        let archivedRequest = wasRunning ? runningRequest ?? request : request
+        finishHistory(for: archivedRequest, cancelled: cancelled, error: error, finalText: finalText)
         if wasRunning { runningRequest = nil }
         if case .translation(let id, _) = request.content {
             pinTranslations[id]?.finish(cancelled: cancelled, error: error, finalText: finalText)
@@ -623,6 +644,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     }
     private func discardFile(_ url: URL?) {
         guard let url else { return }
+        historyRecordIDs.removeValue(forKey: url)
         if ready, !shuttingDown, backend?.isRunning == true {
             command(["id": UUID().uuidString, "action": "forget", "session": url.lastPathComponent])
         }
@@ -781,7 +803,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         updateControls()
     }
 
-    private func openPinTranslation(_ id: UUID, image: NSImage, language: TranslationLanguage? = nil) {
+    private func openPinTranslation(_ id: UUID, image: NSImage, language: TranslationLanguage? = nil,
+                                    restoredText: String? = nil) {
         guard !captureActive, let position = pinnedImages.geometry(for: id),
               let parent = pinnedImages.window(for: id) else { return }
         // A pin already owns an image and any earlier questions, even when selected elsewhere.
@@ -792,6 +815,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         let translation = previous ?? FloatingTranslationController(language: target)
         if previous == nil {
             pinTranslations[id] = translation
+            if let restoredText { translation.restore(language: target, text: restoredText) }
             translation.placementObstacles = { [weak self] in self?.placementObstacles(for: id) ?? [] }
             translation.onHighlight = { [weak self] in self?.pinnedImages.setHighlighted($0, for: id) }
             translation.onStart = { [weak self] in self?.submitTranslation(for: id, language: $0) }
@@ -824,7 +848,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         translation.show(rect: position.rect, visibleFrame: position.visibleFrame)
         pinPanels[id] = .translation
         pinnedImages.setQuestionVisible(true, for: id)
-        if previous == nil {
+        if previous == nil && restoredText == nil {
             if file(for: id) == nil {
                 translation.finish(error: "无法准备这张截图，请缩小范围后重新框选。")
             } else if UserDefaults.standard.bool(forKey: Self.translationConsentKey) {
@@ -1006,6 +1030,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         statusPins.onTogglePins = { [weak self] in self?.toggleAllPins() }
         statusPins.onCloseAll = { [weak self] in self?.closePins() }
         statusPins.onMainWindow = { [weak self] in self?.showMainWindow() }
+        statusPins.onHistory = { [weak self] in self?.showHistoryWindow() }
         statusPins.onQuit = { NSApp.terminate(nil) }
     }
 
@@ -1035,7 +1060,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         }
         translation.begin(language: language, queued: busy || !ready)
         if !ready { translation.setWaitingForConnection() }
-        waitingRequests.append(ModelRequest(file: file, content: .translation(id, language)))
+        var request = ModelRequest(file: file, content: .translation(id, language))
+        beginHistory(for: &request)
+        waitingRequests.append(request)
         startNextRequest()
         updateControls()
     }
@@ -1043,6 +1070,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         captureController.onComplete = { [weak self] selection in
             guard let self = self else { return }
             self.captureActive = false
+            self.restoreHistoryAfterCapture = false
             let translation = self.captureTranslation
             self.captureTranslation = nil
             if translation != nil { self.rememberTranslationMode(true) }
@@ -1162,6 +1190,160 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             self.updatePinLists()
         }
     }
+
+    // History belongs to the screenshot file's conversation, independent of visible pins.
+    private func configureHistory() {
+        do {
+            let store = try HistoryStore()
+            historyStore = store
+            historyWarning = nil
+            store.onChange = { [weak self] in self?.historyWindow?.refresh() }
+        } catch {
+            reportHistoryError(error)
+        }
+    }
+
+    private func reportHistoryError(_ error: Error) {
+        historyWarning = "部分历史记录未能保存：\(error.localizedDescription)"
+        historyWindow?.storageWarning = historyWarning
+        historyWindow?.refresh()
+    }
+
+    private func beginHistory(for request: inout ModelRequest) {
+        guard let historyStore else { return }
+        let id = historyRecordIDs[request.file] ?? UUID()
+        let turn: HistoryTurn
+        switch request.content {
+        case .question(let question, _):
+            turn = HistoryTurn(id: request.id, kind: .question, question: question, language: nil,
+                               date: Date(), answer: "", status: .pending, error: nil)
+        case .translation(_, let language):
+            turn = HistoryTurn(id: request.id, kind: .translation, question: "翻译成\(language.title)",
+                               language: language.rawValue, date: Date(), answer: "", status: .pending, error: nil)
+        }
+        historyRecordIDs[request.file] = id
+        do {
+            try historyStore.begin(recordID: id, imageFile: request.file,
+                                   imageName: chat(for: request.file)?.imageLabel ?? "截图", turn: turn)
+            request.historyRecordID = id
+        } catch {
+            reportHistoryError(error)
+        }
+    }
+
+    private func finishHistory(for request: ModelRequest, cancelled: Bool, error: String?, finalText: String?) {
+        guard let historyStore, let id = request.historyRecordID else { return }
+        let answer = finalText.flatMap { $0.isEmpty ? nil : $0 } ?? request.historyAnswer
+        let missingAnswer = !cancelled && error == nil && answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let failure = error ?? (missingAnswer ? "未收到回答内容" : nil)
+        let state: HistoryTurnStatus = cancelled ? .cancelled : (failure == nil ? .completed : .failed)
+        do {
+            try historyStore.finish(recordID: id, turnID: request.id, answer: answer, status: state, error: failure)
+        } catch {
+            reportHistoryError(error)
+        }
+    }
+
+    private func historyContext(for request: ModelRequest) -> String? {
+        guard let id = request.historyRecordID, let record = historyStore?.record(id) else { return nil }
+        var remaining = 10_000
+        var context: [String] = []
+        for turn in record.turns.reversed() where turn.id != request.id && turn.status == .completed && !turn.answer.isEmpty {
+            let entry = "用户：\(turn.question.prefix(2000))\n回答：\(turn.answer.prefix(3500))"
+            guard remaining > 0 else { break }
+            context.append(String(entry.prefix(remaining)))
+            remaining -= entry.count
+        }
+        return context.isEmpty ? nil : context.reversed().joined(separator: "\n\n")
+    }
+
+    @objc private func showHistoryWindow() {
+        guard !captureActive, !shuttingDown else { return }
+        statusPopover.close()
+        if historyStore == nil { configureHistory() }
+        guard let historyStore else {
+            let alert = NSAlert()
+            alert.messageText = "无法打开每日记录"
+            alert.informativeText = historyWarning ?? "无法读取本机历史记录。"
+            alert.runModal()
+            return
+        }
+        if historyWindow == nil {
+            let controller = HistoryWindowController(store: historyStore)
+            controller.storageWarning = historyWarning
+            controller.onRepin = { [weak self] id in self?.repinHistory(id) }
+            controller.onClose = { [weak self] in
+                guard let self, !self.window.isVisible else { return }
+                NSApp.setActivationPolicy(.accessory)
+            }
+            historyWindow = controller
+        }
+        NSApp.setActivationPolicy(.regular)
+        historyWindow?.showHistory()
+    }
+
+    private func repinHistory(_ recordID: UUID) {
+        guard !captureActive, let historyStore, let record = historyStore.record(recordID) else { return }
+        if let file = historyRecordIDs.first(where: { $0.value == recordID && chat(for: $0.key) != nil })?.key {
+            if let id = pinID(for: file) {
+                if pinUndo.contains(id) { pinUndo.undo(id) }
+                setAllPinsHidden(false)
+                reopenPinPanel(id)
+                pinnedImages.locate(id)
+            } else if selectedURL == file {
+                pinSelectedImage()
+            }
+            return
+        }
+        guard let image = historyStore.image(for: recordID),
+              let visible = historyWindow?.window?.screen?.visibleFrame ?? NSScreen.main?.visibleFrame else { return }
+        setAllPinsHidden(false)
+        let scale = min(1, min(visible.width * 0.6 / max(image.size.width, 1), visible.height * 0.6 / max(image.size.height, 1)))
+        let size = NSSize(width: image.size.width * scale, height: image.size.height * scale)
+        let origin: NSPoint
+        if let position = activePin.flatMap({ pinnedImages.geometry(for: $0) }), position.visibleFrame == visible {
+            origin = NSPoint(x: position.rect.minX + 24, y: position.rect.minY - 24)
+        } else {
+            origin = NSPoint(x: visible.midX - size.width / 2, y: visible.midY - size.height / 2)
+        }
+        let rect = NSRect(origin: origin, size: size)
+        let id = pinnedImages.pin(image: image, rect: rect, visibleFrame: visible)
+        selectPin(id, image: image, showQuestion: false)
+        guard let file = selectedURL else { return }
+        historyRecordIDs[file] = recordID
+        restoreHistoryConversation(record)
+        if let turn = record.turns.last, turn.kind == .translation, turn.status == .completed,
+           !turn.answer.isEmpty, let language = turn.language.flatMap(TranslationLanguage.init(rawValue:)) {
+            openPinTranslation(id, image: image, language: language, restoredText: turn.answer)
+        } else {
+            showPinQuestion(id, image: image)
+        }
+        updateControls()
+    }
+
+    private func restoreHistoryConversation(_ record: HistoryRecord) {
+        imageLabel.stringValue = record.imageName
+        transcript.string = ""
+        completedTurns = []
+        for turn in record.turns {
+            append(turn.kind == .translation ? "翻译\n" : "你\n", bold: true)
+            append(turn.question + "\n\n")
+            if !turn.answer.isEmpty {
+                append("ScreenAsk\n", bold: true)
+                transcript.textStorage?.append(renderAnswerMarkdown(turn.answer, bodySize: 14.5))
+                append("\n\n")
+                completedTurns.append(FloatingQuestionState(latestQuestion: turn.question, latestAnswer: turn.answer,
+                                                             showsAnswer: true))
+            }
+            if turn.status != .completed {
+                append((turn.error ?? turn.status.title) + "\n\n", color: .secondaryLabelColor)
+            }
+        }
+        lastAnswer = completedTurns.last?.latestAnswer ?? ""
+        status.stringValue = ready ? "已恢复历史记录，可以继续追问" : (connectionError ?? "正在连接 Codex…")
+        pendingImage = true
+    }
+
     private func beginCapture(translation: TranslationLanguage?) {
         guard !captureActive, !shuttingDown, NSApp.modalWindow == nil,
               !NSApp.windows.contains(where: { $0.attachedSheet != nil }) else { return }
@@ -1170,6 +1352,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
            front.processIdentifier != ProcessInfo.processInfo.processIdentifier { applicationBeforeHotKey = front }
         restoreMainAfterCapture = window.isVisible
         restoreFloatingAfterCapture = floatingQuestion?.isVisible == true
+        restoreHistoryAfterCapture = historyWindow?.window?.isVisible == true
+        historyWindow?.window?.orderOut(nil)
         statusPopover.close()
         captureTranslation = translation
         captureActive = true
@@ -1194,6 +1378,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         if restoreFloatingAfterCapture, let id = activePin, let image = preview.image {
             showPinQuestion(id, image: image)
         }
+        if restoreHistoryAfterCapture { historyWindow?.showHistory() }
+        restoreHistoryAfterCapture = false
         if let previous, !previous.isTerminated { previous.activate() }
         updateControls()
     }
@@ -1231,7 +1417,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         if sender === window {
             window.orderOut(nil)
-            NSApp.setActivationPolicy(.accessory)
+            if historyWindow?.window?.isVisible != true { NSApp.setActivationPolicy(.accessory) }
             return false
         }
         return true
@@ -1245,6 +1431,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         undoPinHotKey.unregister()
         pinUndo.clear()
         captureController.cancel()
+        if let historyStore {
+            for request in [runningRequest].compactMap({ $0 }) + waitingRequests {
+                guard let id = request.historyRecordID else { continue }
+                try? historyStore.finish(recordID: id, turnID: request.id, answer: request.historyAnswer,
+                                         status: .interrupted, error: nil)
+            }
+        }
         let files = Set([selectedURL, runningRequest?.file].compactMap { $0 } +
                         waitingRequests.map(\.file) + savedChats.values.compactMap(\.file))
         pinnedImages.closeAll()

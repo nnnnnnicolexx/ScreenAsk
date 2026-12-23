@@ -241,6 +241,15 @@ final class FloatingTranslationController: NSObject {
         render()
     }
 
+    func restore(language: TranslationLanguage, text: String) {
+        self.language = language
+        resultLanguage = language
+        translatedText = text
+        incoming = ""
+        state = .finished
+        render()
+    }
+
     func setQueued(_ queued: Bool) {
         switch state {
         case .queued, .connecting, .translating:

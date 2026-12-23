@@ -12,7 +12,7 @@ elif [[ -f "$signing_preference" ]]; then
 else
     identity=-
 fi
-sources=(ScreenAsk.swift Capture.swift CaptureHotKey.swift FloatingQuestionPanel.swift FloatingTranslationPanel.swift PinnedImage.swift StatusPinsPopover.swift PinUndoToast.swift Workbench.swift)
+sources=(ScreenAsk.swift Capture.swift CaptureHotKey.swift FloatingQuestionPanel.swift FloatingTranslationPanel.swift PinnedImage.swift StatusPinsPopover.swift PinUndoToast.swift Workbench.swift HistoryStore.swift HistoryWindow.swift)
 architecture=$(uname -m)
 sdk=$(xcrun --sdk macosx --show-sdk-path)
 compiler=$(xcrun --sdk macosx --find swiftc)
@@ -67,7 +67,7 @@ trap 'rm -rf -- "$stage"' EXIT
 bundle="$stage/ScreenAsk.app"
 app="$bundle/Contents"
 mkdir -p "$app/MacOS" "$app/Resources"
-"$compiler" -sdk "$sdk" -target "$architecture-apple-macos14.0" -module-cache-path "$stage/module-cache" "${sources[@]}" -framework AppKit -framework Carbon -framework UniformTypeIdentifiers -framework ScreenCaptureKit -o "$app/MacOS/ScreenAsk"
+"$compiler" -sdk "$sdk" -target "$architecture-apple-macos14.0" -module-cache-path "$stage/module-cache" "${sources[@]}" -framework AppKit -framework Carbon -framework UniformTypeIdentifiers -framework ScreenCaptureKit -framework Vision -lsqlite3 -o "$app/MacOS/ScreenAsk"
 cp backend.py "$app/Resources/backend.py"
 cp ../codex-vision-test.png "$app/Resources/example.png"
 print -r -- "$fingerprint" > "$bundle/$stamp"

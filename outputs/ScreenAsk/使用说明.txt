@@ -28,11 +28,16 @@ ScreenAsk 0.4 · 本机试用版（macOS 14+）
 - 在问答框里按 Esc 可以单独收起回答，点贴图的“提问”可重新打开。右键点击图片，或将鼠标移到图片上点“…”菜单，可复制图片、保存 PNG、恢复原始大小或关闭贴图。
 - 从菜单栏可定位贴图、隐藏或恢复全部贴图（⌥⌘H）、打开主窗口（⌘0）或退出。主窗口左栏列出贴图，右侧显示所选图和完整对话。
 
+每日记录与收藏
+- 在菜单栏选择“每日记录”，即可按日期浏览已经提交的截图提问和翻译。同一张截图的追问自动追加到原记录，点开可查看原图和完整对话。
+- 搜索问题、回答或截图中文字，或按提问、翻译类型筛选。点星标收藏整条记录，在“收藏”页可以按收藏时间或类型排列。
+- 从记录详情点“贴图”重新置顶历史截图，可以继续追问。已提交的记录在关闭贴图、重启应用、切换 Codex 账号后依然保留。
+
 当前版本
-- 截图模式仅在本机临时冻结屏幕供框选。发送首问或使用截图翻译时，所选区域会在任务开始时提交给模型。试用版不保存聊天历史。
+- 截图模式仅在本机临时冻结屏幕供框选。发送首问或使用截图翻译时，所选区域会在任务开始时提交给模型。已提交的截图、问答、译文和收藏保存在本机 ~/Library/Application Support/ScreenAsk/History，OCR 在本机进行。恢复历史对话后继续提问时，同一张图之前的对话会作为参考提交给模型。
 - 复用本机已有的 Codex 登录，需要网络，依赖现有 Codex CLI 与 /usr/bin/python3。检测到账号切换或登录失效后会自动重连。正在处理和排队的截图会保留，连接后可手动重试。若还未登录，在 Codex 完成登录即可，ScreenAsk 可以继续开着。
 - 此包按当前 Mac 编译。Windows 客户端、公司统一模型配置和团队管理尚未完成。
 - 本地试用通过 Codex App Server 连接。正式团队部署的认证与模型接入方案仍需确定。
 
 源码
-ScreenAsk.swift 为主窗口与集成，Capture.swift 为截图，FloatingQuestionPanel.swift 为旁边问答，FloatingTranslationPanel.swift 为译文，PinnedImage.swift 为置顶贴图，backend.py 为模型连接，build.sh 用于重新构建。
+ScreenAsk.swift 为主窗口与集成，Capture.swift 为截图，FloatingQuestionPanel.swift 为旁边问答，FloatingTranslationPanel.swift 为译文，PinnedImage.swift 为置顶贴图，HistoryStore.swift 和 HistoryWindow.swift 为本机每日记录与收藏，backend.py 为模型连接，build.sh 用于重新构建。

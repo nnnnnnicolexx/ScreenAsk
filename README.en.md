@@ -40,6 +40,12 @@ Choose **打开主窗口** (open main window) from the menu bar. Select a pin in
 
 ![The workbench with a list of pins, an image preview, and a multi-turn conversation](docs/images/screenask-workbench.png)
 
+## Daily history and favorites
+
+Choose **每日记录** (daily history) from the menu bar to browse submitted screenshot questions and translations by date. Follow-up questions about the same screenshot stay in one record with its original image and full conversation. Search questions, answers, or text recognized on your Mac, and filter by question or translation.
+
+Star a record to save it to **收藏** (favorites), where you can sort by recently starred or type. Use **贴图** (pin) to bring a historical screenshot back to the desktop and continue its conversation. Records and favorites remain available after closing pins, restarting the app, or changing Codex accounts.
+
 ## Try it on a Mac
 
 ScreenAsk 0.4 runs on **macOS 14 or later** and has been built on Apple Silicon. Install the Xcode Command Line Tools, then download the source and build the app.
@@ -62,7 +68,7 @@ To ask questions, you need an internet connection and a local Codex login with a
 
 - **Capture from any app.** Press **F2**, or **Fn + F2** if the key changes the display brightness.
 - **Keep the pin and hide the answer.** Press **Esc** in the question panel. Use its **…** menu to copy an answer.
-- **Your images.** Capturing and pinning happen on your Mac. When you submit a first question or use screenshot translation, the selected region goes to the model through your Codex account once the task reaches the front of the queue. The trial keeps no local chat history between sessions.
+- **Your images.** Capturing and pinning happen on your Mac. When you submit a first question or use screenshot translation, the selected region goes to the model through your Codex account once the task reaches the front of the queue. Submitted screenshots, conversations, translations, and favorites are saved on your Mac in `~/Library/Application Support/ScreenAsk/History`. OCR runs locally. When you continue a restored conversation, prior turns about that screenshot are provided to the model as context.
 - **Requirements and plans.** The app uses `/usr/bin/python3`. A Windows app and company-managed model settings are planned.
 
 The build script targets the architecture of the Mac running it.
