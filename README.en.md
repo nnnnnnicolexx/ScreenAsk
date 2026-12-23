@@ -44,7 +44,13 @@ Choose **打开主窗口** (open main window) from the menu bar. Select a pin in
 
 Choose **每日记录** (daily history) from the menu bar to browse submitted screenshot questions and translations by date. Follow-up questions about the same screenshot stay in one record with its original image and full conversation. Search questions, answers, or text recognized on your Mac, and filter by question or translation.
 
+![Daily history showing records grouped by date, screenshot thumbnails, and a multi-turn conversation](docs/images/screenask-history.png)
+
 Star a record to save it to **收藏** (favorites), where you can sort by recently starred or type. Use **贴图** (pin) to bring a historical screenshot back to the desktop and continue its conversation. Records and favorites remain available after closing pins, restarting the app, or changing Codex accounts.
+
+![Favorites showing starred records, the original screenshot, and its translation](docs/images/screenask-favorites.png)
+
+Both screenshots show the current macOS interface populated with sample records.
 
 ## Try it on a Mac
 
